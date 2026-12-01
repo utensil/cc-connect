@@ -1017,6 +1017,21 @@ imports that work instead of reimplementing it.
   Tests: `TestAgyACP_SteerReturnsBeforeTheTurnEnds`,
   `TestAgyACP_SteerWhilePermissionPendingIsDeferred`,
   `TestAgyACP_SecondSteerIsDeferred`.
+- **A deferred steer falls through to the durable queue (2026-12-01)**: when the
+  adapter answers `core.ErrSteerDeferred` (a permission prompt is pending, or a
+  previous steer is still settling), the engine treats it as "not right now"
+  rather than a failure, so the message takes the normal queue path: it is
+  preserved, acknowledged as queued with the neutral "📬 Message received — will
+  process after the current task finishes." line, and it keeps that path's
+  orphan-drain guard. Nothing suggests `/steer` for a message that was already
+  handled as an automatic steer. An explicit `/steer` that is deferred queues the
+  guidance instead of dropping it or claiming it was applied. The `/steer` hint
+  (`MsgPreviousProcessing`) still appears where the queue path itself is used —
+  recalled-stop wait, queue-full, `/compress`, custom commands and skills while
+  busy — which is unchanged. Tests:
+  `TestSteerBusyMessage_DeferredFallsThroughToTheQueue`,
+  `TestSteerBusyMessage_UnsupportedKeepsTheHint`,
+  `TestCmdSteer_DeferredQueuesTheGuidance`.
 - **The turn cap is an idle window, not a hard 15 minutes (2026-12-01)**: with no
   `timeout_mins`, an agy turn is bounded by **30 minutes of no ACP traffic**;
   every frame (thought, tool, usage, prompt reply) refreshes it, so long working
