@@ -734,6 +734,58 @@ with `/` or `~`; otherwise it is a model name (bare form), so both
 - Related: `Combined /model <model> <reasoning>` entry above — `/agent` now
   subsumes it for the switch case; `/model` remains for model-only changes.
 
+### ACP model catalog and live model switching
+
+`type = "acp"` projects gained a `/model` picker and live switching, so an ACP
+backend that advertises models can be steered from IM instead of only from its
+own TUI. Gemini CLI's ACP mode is the reason this exists in the fork: it is the
+only transport that gives that CLI a live model switch, a live mode switch, and
+`/stop` without dropping the conversation.
+
+- Catalog sources, in the order the session sees them: the standard
+  `configOptions` block (kimi, cursor), or the `models.availableModels` /
+  `currentModelId` block newer CLIs (Gemini CLI) return from `session/new` and
+  `session/load`. `configOptions` also refreshes from `session/update`
+  notifications. Nothing is hardcoded: an ACP agent that advertises no catalog
+  keeps an empty `/model` and callers fall back to their own defaults.
+- Switching: `session/set_config_option` first (the standard call upstream uses),
+  then `unstable_setSessionModel` on any failure — Gemini CLI implements only the
+  latter, and a backend that implements the standard method but rejects the value
+  fails the second call too. Both attempts are logged; only a double rejection
+  is a warning. `unstable_*` is how ACP carries experimental methods, so the
+  fallback is additive rather than a fork-only dialect. The live switch is what
+  the engine drives through the session's `LiveModelSwitcher`; the agent's
+  `SetModel` is a plain setter that records the override for the next start.
+- `/model` is accepted at all only because the ACP agent also implements
+  `core.SessionModelStarter`: this fork's engine refuses a session-scoped model
+  change for a `ModelSwitcher`-only agent (upstream has no such gate, so the port
+  had to add the starter rather than just the switcher).
+- A `/model` switch closes the engine's session, and the next `session/load`
+  would restore the model persisted at creation. The chosen model is therefore
+  tracked separately (`modelOverride`) and re-applied right after every
+  handshake; a server-reported current value never clobbers it.
+- Ported from upstream `0c908506` (model discovery/live switching via
+  configOptions), adapted for the fork's older `Send(prompt, images, files)`
+  signature. Upstream `5cd74bf3` (`thought_level` as reasoning effort) is
+  **not** ported: Gemini CLI exposes no thinking-level control over ACP, so it
+  would add a `/reasoning` surface this fork cannot exercise.
+- Tests: `TestAbsorbModels_GeminiBlock`, `TestAbsorbConfigOptions_ModelEntry`,
+  `TestSetLiveModel_UsesStandardMethodWhenSupported`,
+  `TestSetLiveModel_FallsBackToUnstableSetSessionModel` (pins the call order),
+  `TestSetLiveModel_RejectedByBothMethods`, `TestSetLiveModel_RejectsEmptyInputs`,
+  `TestAgent_ModelCacheAndOverride` (an override survives a server report),
+  `TestSession_HandshakeAbsorbsGeminiModelsBlock` (a `session/new` reply carrying
+  Gemini's `models` block reaches the agent, and a switch works right after the
+  handshake), `TestAgent_StartSessionWithModelStoresTheOverride`. The two switch
+  tests assert the JSON-RPC params (`sessionId`+`configId`+`value`, and
+  `sessionId`+`modelId`), not just the method names.
+- Residual risk: a backend that accepts `set_config_option` but ignores the
+  `model` config id answers success without changing anything, and the adapter
+  cannot tell; the same is true of a backend that answers `unstable_setSessionModel`
+  without switching. Confirm with the CLI's own next-turn behaviour before
+  trusting a silent success. The catalog is session-derived and not persisted, so
+  a freshly restarted daemon shows an empty `/model` until the next handshake.
+
 ### Combined `/model <model> <reasoning>`
 
 `/model` accepts an optional trailing reasoning effort so model + reasoning

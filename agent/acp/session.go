@@ -72,6 +72,7 @@ type acpSessionConfig struct {
 	resumeSessionID string
 	authMethod      string
 	initialMode     string           // if non-empty, applied via session/set_mode after session/new
+	initialModel    string           // if non-empty, applied via SetLiveModel after the handshake
 	callbacks       sessionCallbacks // may be nil
 }
 
@@ -155,6 +156,19 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		}
 	}
 
+	// A model chosen via /model outlives the session it was set on (the engine
+	// closes the session on switch and starts a fresh one for the next turn),
+	// so re-apply it here: session/load would otherwise restore the model that
+	// was persisted when the session was created.
+	if strings.TrimSpace(cfg.initialModel) != "" {
+		if ok := s.SetLiveModel(cfg.initialModel); !ok {
+			slog.Warn("acp: initial model could not be applied",
+				"model", cfg.initialModel,
+				"session_id", s.currentACPSessionID(),
+			)
+		}
+	}
+
 	return s, nil
 }
 
@@ -216,12 +230,16 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 			slog.Warn("acp: session/load failed, starting new session", "error", err)
 		} else {
 			var lr struct {
-				SessionID string         `json:"sessionId"`
-				Modes     *acpModesBlock `json:"modes"`
+				SessionID     string            `json:"sessionId"`
+				Modes         *acpModesBlock    `json:"modes"`
+				Models        *acpModelsBlock   `json:"models"`
+				ConfigOptions []acpConfigOption `json:"configOptions"`
 			}
 			if json.Unmarshal(loadRes, &lr) == nil && lr.SessionID != "" {
 				s.setACPSessionID(lr.SessionID)
 				s.absorbModes(lr.Modes)
+				s.absorbModels(lr.Models)
+				s.absorbConfigOptions(lr.ConfigOptions)
 				return nil
 			}
 		}
@@ -236,8 +254,10 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 		return fmt.Errorf("acp: session/new: %w", err)
 	}
 	var sn struct {
-		SessionID string         `json:"sessionId"`
-		Modes     *acpModesBlock `json:"modes"`
+		SessionID     string            `json:"sessionId"`
+		Modes         *acpModesBlock    `json:"modes"`
+		Models        *acpModelsBlock   `json:"models"`
+		ConfigOptions []acpConfigOption `json:"configOptions"`
 	}
 	if err := json.Unmarshal(newRes, &sn); err != nil {
 		return fmt.Errorf("acp: parse session/new: %w", err)
@@ -247,6 +267,8 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 	}
 	s.setACPSessionID(sn.SessionID)
 	s.absorbModes(sn.Modes)
+	s.absorbModels(sn.Models)
+	s.absorbConfigOptions(sn.ConfigOptions)
 	return nil
 }
 
@@ -267,6 +289,167 @@ func (s *acpSession) absorbModes(block *acpModesBlock) {
 	if s.callbacks != nil {
 		s.callbacks.reportModes(*block)
 	}
+}
+
+// acpModelsBlock mirrors the `models` object Gemini CLI returns from
+// session/new and session/load. It is the second way a backend advertises a
+// model catalog over ACP, alongside the standard `configOptions`.
+type acpModelsBlock struct {
+	AvailableModels []acpModelInfo `json:"availableModels"`
+	CurrentModelID  string         `json:"currentModelId"`
+}
+
+// acpModelInfo is one entry of a `models.availableModels` block.
+type acpModelInfo struct {
+	ModelID     string `json:"modelId"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// absorbModels converts a `models` block into the neutral catalog and reports
+// it to the parent agent, which renders `/model` from it.
+func (s *acpSession) absorbModels(block *acpModelsBlock) {
+	if block == nil || len(block.AvailableModels) == 0 {
+		return
+	}
+	models := make([]core.ModelOption, 0, len(block.AvailableModels))
+	for _, m := range block.AvailableModels {
+		name := strings.TrimSpace(m.ModelID)
+		if name == "" {
+			continue
+		}
+		desc := strings.TrimSpace(m.Name)
+		if desc == "" {
+			desc = strings.TrimSpace(m.Description)
+		}
+		models = append(models, core.ModelOption{Name: name, Desc: desc})
+	}
+	if len(models) == 0 || s.callbacks == nil {
+		return
+	}
+	s.callbacks.reportModels(block.CurrentModelID, models)
+}
+
+// acpConfigOption is one entry of the standard `configOptions` block that
+// model-capable ACP backends (kimi, cursor) return with the session.
+type acpConfigOption struct {
+	Type         string           `json:"type"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	CurrentValue string           `json:"currentValue"`
+	Options      []acpModelChoice `json:"options"`
+}
+
+// acpModelChoice is one entry of a `configOptions[].options` list.
+type acpModelChoice struct {
+	Value       string `json:"value"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
+	for _, opt := range options {
+		if opt.ID != "model" {
+			continue
+		}
+		models := make([]core.ModelOption, 0, len(opt.Options))
+		for _, o := range opt.Options {
+			alias := o.Name
+			if alias == "" {
+				alias = o.Value
+			}
+			models = append(models, core.ModelOption{
+				Name:  o.Value,
+				Alias: alias,
+				Desc:  o.Description,
+			})
+		}
+		if s.callbacks != nil {
+			s.callbacks.reportModels(opt.CurrentValue, models)
+		}
+	}
+}
+
+// maybeAbsorbConfigOptionUpdate keeps the cached catalog in sync when the
+// backend announces a changed configOptions block mid-session.
+func (s *acpSession) maybeAbsorbConfigOptionUpdate(params json.RawMessage) {
+	var wrap struct {
+		Update struct {
+			Kind          string            `json:"sessionUpdate"`
+			ConfigOptions []acpConfigOption `json:"configOptions"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &wrap) != nil || len(wrap.Update.ConfigOptions) == 0 {
+		return
+	}
+	if wrap.Update.Kind != "" && wrap.Update.Kind != "config_option_update" {
+		return
+	}
+	s.absorbConfigOptions(wrap.Update.ConfigOptions)
+}
+
+var _ core.LiveModelSwitcher = (*acpSession)(nil)
+
+// SetLiveModel switches the model of this session without replacing the
+// conversation. ACP backends disagree on the method: the standard
+// `session/set_config_option` (kimi, cursor) and Gemini CLI's
+// `unstable_setSessionModel`. Try the standard call first and fall back on any
+// failure (a backend that implements the standard method but rejects the value
+// fails the second call too), so one adapter serves both without a per-CLI
+// switch.
+func (s *acpSession) SetLiveModel(model string) bool {
+	if !s.alive.Load() {
+		return false
+	}
+	sid := s.currentACPSessionID()
+	model = strings.TrimSpace(model)
+	if sid == "" || model == "" {
+		return false
+	}
+
+	res, err := s.tr.call(s.ctx, "session/set_config_option", map[string]any{
+		"sessionId": sid,
+		"configId":  "model",
+		"value":     model,
+	})
+	if err == nil {
+		var resp struct {
+			ConfigOptions []acpConfigOption `json:"configOptions"`
+		}
+		if json.Unmarshal(res, &resp) == nil && len(resp.ConfigOptions) > 0 {
+			s.absorbConfigOptions(resp.ConfigOptions)
+		}
+		slog.Info("acp: live model applied",
+			"model", model, "session_id", sid, "method", "session/set_config_option")
+		return true
+	}
+	slog.Debug("acp: session/set_config_option rejected, trying unstable_setSessionModel",
+		"model", model, "error", err)
+
+	fres, ferr := s.tr.call(s.ctx, "unstable_setSessionModel", map[string]any{
+		"sessionId": sid,
+		"modelId":   model,
+	})
+	if ferr != nil {
+		slog.Warn("acp: model switch rejected by both methods",
+			"model", model,
+			"session_id", sid,
+			"config_option_error", err,
+			"unstable_set_session_model_error", ferr,
+		)
+		return false
+	}
+	// Gemini returns an updated models block here; absorbing it keeps the picker
+	// and the current-model marker in sync after the switch.
+	var uresp struct {
+		Models *acpModelsBlock `json:"models"`
+	}
+	if json.Unmarshal(fres, &uresp) == nil {
+		s.absorbModels(uresp.Models)
+	}
+	slog.Info("acp: live model applied",
+		"model", model, "session_id", sid, "method", "unstable_setSessionModel")
+	return true
 }
 
 func (s *acpSession) setACPSessionID(id string) {
@@ -372,6 +555,7 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 	}
 	s.cacheToolCallInput(params)
 	s.maybeAbsorbCurrentModeUpdate(params)
+	s.maybeAbsorbConfigOptionUpdate(params)
 	sid := s.currentACPSessionID()
 	// Debug log to capture raw session/update JSON for troubleshooting vendor compatibility
 	slog.Debug("acp: session/update", "session_id", sid, "params", string(params))
@@ -394,7 +578,7 @@ func (s *acpSession) maybeAbsorbCurrentModeUpdate(params json.RawMessage) {
 		return
 	}
 	var head struct {
-		Kind     string `json:"sessionUpdate"`
+		Kind          string `json:"sessionUpdate"`
 		CurrentModeID string `json:"currentModeId"`
 	}
 	if json.Unmarshal(wrap.Update, &head) != nil {

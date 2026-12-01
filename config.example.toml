@@ -2042,6 +2042,16 @@ app_secret = "your-feishu-app-secret"
 # For Devin specifically, prefer the dedicated `type = "devin"` section above.
 # 针对 Devin 建议直接使用上面的 type = "devin"；下面的 type = "acp" 主要给其他
 # 通用 ACP 工具使用。
+#
+# `/model` is filled from the catalog the backend advertises on the ACP session
+# (standard `configOptions`, or the `models` block newer CLIs such as Gemini
+# CLI send) and switches live: the adapter calls `session/set_config_option`
+# and falls back to `unstable_setSessionModel` for backends that only implement
+# that method. `/mode` uses the modes the same handshake reports.
+# `/model` 的候选来自后端在 ACP 会话中公布的目录（标准 `configOptions`，或 Gemini
+# CLI 等新 CLI 发送的 `models` 块），切换是实时的：适配器先调
+# `session/set_config_option`，只实现 `unstable_setSessionModel` 的后端会走回退。
+# `/mode` 同样使用握手返回的 modes。
 
 # --- Example: Cursor Agent CLI (npm: @anthropic-ai/cursor-agent) ---
 # [[projects]]
