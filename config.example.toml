@@ -2311,8 +2311,17 @@ app_secret = "your-feishu-app-secret"
 # =============================================================================
 # Requires: agy installed locally (refer to https://antigravity.google/docs/cli-overview)
 # 需要安装：本地已安装 agy 命令 (参考 https://antigravity.google/docs/cli-overview)
-# Antigravity CLI uses `agy -p` under the hood.
-# Antigravity CLI 底层使用 `agy -p` 命令。
+# With agy >= 1.5.13 the adapter uses `agy acp` (one long-lived process per
+# conversation: steering, /stop, permission prompts, progress events); older
+# builds fall back to `agy -p` per turn.
+# agy >= 1.5.13 时使用 `agy acp`（每个会话一个常驻进程：可插入指令、/stop、权限
+# 确认、进度事件）；更旧的版本退回每回合一次的 `agy -p`。
+#
+# Authentication: `agy acp --login` (Google sign-in in a browser, stored in the
+# OS keyring) or GEMINI_API_KEY / AGY_ADC_AUTH in `env`. This lane serves Google
+# AI Pro / Ultra plans.
+# 认证：`agy acp --login`（浏览器 Google 登录，凭证存于系统钥匙串）或在 `env`
+# 中提供 GEMINI_API_KEY / AGY_ADC_AUTH。此通道服务 Google AI Pro / Ultra 订阅。
 #
 # [[projects]]
 # name = "my-antigravity-project"
@@ -2323,7 +2332,8 @@ app_secret = "your-feishu-app-secret"
 # [projects.agent.options]
 # work_dir = "/path/to/project"
 # mode = "default"  # "default" | "yolo" | "plan"
-# cmd = "agy"      # CLI binary name (default: "agy") / CLI 二进制名称（默认 "agy"）
+# cmd = "agy"      # binary name, or an absolute path: agy is usually NOT on launchd's PATH
+#                  # 二进制名称，或绝对路径：agy 通常不在 launchd 的 PATH 中
 # timeout_mins = 30  # Timeout per conversation turn (minutes) / 每次对话超时时间（分钟）
 #
 # Mode options / 模式说明:

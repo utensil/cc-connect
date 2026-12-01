@@ -831,6 +831,61 @@ agent worked was queued until the turn ended and `/stop` killed the process.
   no reasoning-effort control, so `/reasoning` reports "not supported" and
   `/agent gemini <model> <reasoning>` is rejected before anything is applied.
 
+### Antigravity CLI (`agy`): ACP transport and stream-json headless parity
+
+The Antigravity adapter was the least capable in the fork: headless only, one
+process per turn, text-level parsing, no steering, no permission prompts, no
+progress events, and a `model` setting it logged as ignored. Upstream solved
+that in `chenhg5/cc-connect` between `df1451b4` and `main` (31 commits); this
+imports that work instead of reimplementing it.
+
+- **Import**: `agent/antigravity/{acp_session,output,permission_bridge}.go` plus
+  their tests and the new `agent/antigravityhook` package, and the reworked
+  `antigravity.go`/`session.go`. Provenance: upstream `0808d206` (steer through
+  native agy ACP), `e1c75dde` (thought/tool/plan/usage parsing),
+  `50704d0d` (startup and turn settlement), `d1f5572f` (require the agy 1.5.13
+  ACP cwd fix), `d1825bca` (progress events), `2bc5f99b`/`5e937af3`/`7e7b13ec`
+  (robustness), `9e58b9e9`/`72fca2a6` (headless failure reporting).
+- **Behaviour now**: `agy --version >= 1.5.13` selects the ACP transport
+  (`agy acp`, one long-lived process per conversation) automatically, otherwise
+  the headless path keeps working. ACP gives same-turn steering (the engine's
+  `/steer` and busy-message paths reach `SendMidTurn` through the fork's
+  `core.SessionSteerer`), `session/resume`, `session/set_model`,
+  `session/set_config_option` for `thought_level`, `session/set_mode`, the
+  permission bridge, turn cancel, context-window reporting, and rich progress
+  events. Headless gained `--mode`, stream-json event parsing, and empty-run/
+  process-failure reporting.
+- **Fork adaptations** (this is a port, not a verbatim copy):
+  - `AgentSession.Send` here has no `messageID`, so the exported `Send`/
+    `SendMidTurn` drop it and `Steer(prompt)` is added as the
+    `core.SessionSteerer` entry point; upstream's internals are otherwise
+    untouched.
+  - `core.SaveFilesToDisk` is not messageID-scoped in this fork, so the two
+    attachment call sites use the two-argument form. The per-message
+    subdirectory of upstream issue #1552 therefore does not exist here; baseline
+    behaviour matches the other fork adapters.
+- **Hook entry point**: the permission bridge installs an
+  `_agy-permission-hook` subcommand that must answer with a bare JSON decision,
+  so `cmd/cc-connect/antigravity_hook.go` is imported and dispatched at the very
+  top of `main()`, before update checks, logging, or flag parsing. Without that
+  dispatch the hook would fall through into normal bridge startup and could even
+  try to start a second instance; it now fails closed with
+  `{"decision":"deny","reason":"cc-connect permission bridge is unavailable"}`
+  when its env is missing.
+- **Tests**: the upstream unit tests come along and pass against this fork's
+  core (`go test ./agent/antigravity ./agent/antigravityhook`), including the
+  ACP framing/prompt-settlement/permission-bridge suites that drive a scripted
+  helper process rather than a real CLI. `CC_AGY_LIVE_BINARY=<path> go test
+  ./agent/antigravity -run TestAgyACP` is the env-gated live check and is the
+  intended smoke once `agy` is installed and signed in.
+- **Residual risk**: no live `agy` run has been executed from this fork yet
+  (`agy` is not installed on the deploy host as of 2026-12-01), so the ACP
+  handshake against a real binary, keyring auth from a launchd context, and the
+  permission-hook installation are unverified. `agy` self-updates, so the
+  version probe and the ACP method names must be re-checked after upgrades.
+  Antigravity caps Gemini 4 Neon at 512K context (not the 1M of the API), and
+  `--effort max` is refused by the CLI on every model.
+
 ### Combined `/agent <type> [path] [model] [reasoning]`
 
 `/agent` accepts optional trailing `[model] [reasoning]` args so agent, model,

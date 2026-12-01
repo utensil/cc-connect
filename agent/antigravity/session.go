@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -23,28 +22,38 @@ import (
 
 // antigravitySession manages multi-turn conversations with the Antigravity CLI (agy).
 type antigravitySession struct {
-	cmd       string
-	extraArgs []string // extra args from cmd, prepended before agy args
-	workDir   string
-	model     string
-	mode      string
-	timeout   time.Duration
-	extraEnv  []string
-	events    chan core.Event
-	stdin     io.WriteCloser
-	stdinMu   sync.Mutex
-	closeOnce sync.Once
-	permReqID atomic.Value // stores string
-	chatID    atomic.Value // stores string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	alive     atomic.Bool
+	cmd              string
+	extraArgs        []string // extra args from cmd, prepended before agy args
+	workDir          string
+	model            string
+	mode             string
+	timeout          time.Duration
+	extraEnv         []string
+	events           chan core.Event
+	closeOnce        sync.Once
+	chatID           atomic.Value // stores string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	alive            atomic.Bool
+	permissionBridge *agyPermissionBridge
 }
 
-var permissionPromptPattern = regexp.MustCompile(`(?is)(allow|approve|permission).{0,400}(\(y/n\)|\(y\/n\)|\(y\/N\)|\(Y\/n\)|\[y\/n\]|\[y\/N\]|\[Y\/n\]|yes\/no)`)
-
 func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, resumeID string, extraEnv []string, timeout time.Duration) (*antigravitySession, error) {
+	as := newAntigravitySessionState(ctx, cmd, extraArgs, workDir, model, mode, resumeID, extraEnv, timeout)
+	if mode == "default" {
+		bridge, err := newAgyPermissionBridge(as.ctx, as.events)
+		if err != nil {
+			as.cancel()
+			return nil, fmt.Errorf("antigravity: initialize permission bridge: %w", err)
+		}
+		as.permissionBridge = bridge
+	}
+
+	return as, nil
+}
+
+func newAntigravitySessionState(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, resumeID string, extraEnv []string, timeout time.Duration) *antigravitySession {
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	as := &antigravitySession{
@@ -65,7 +74,7 @@ func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, 
 		as.chatID.Store(resumeID)
 	}
 
-	return as, nil
+	return as
 }
 
 func (as *antigravitySession) Send(prompt string, images []core.ImageAttachment, files []core.FileAttachment) error {
@@ -112,16 +121,14 @@ func (as *antigravitySession) Send(prompt string, images []core.ImageAttachment,
 		}
 	}
 
-	var fileRefs []string
-	for i, f := range files {
-		fname := filepath.Base(f.FileName)
-		if fname == "" || fname == "." || fname == ".." {
-			fname = fmt.Sprintf("file_%d_%d", time.Now().UnixMilli(), i)
-		}
-		fpath := filepath.Join(attachDir, fname)
-		if err := os.WriteFile(fpath, f.Data, 0o600); err == nil {
-			fileRefs = append(fileRefs, fpath)
-		}
+	// File attachments go through the shared core helper so we get sanitized
+	// filenames and the "(Files saved locally, please read them: …)" reference
+	// wording shared with the other agents. This fork's helper is not
+	// messageID-scoped (no per-message subdirectory), which is why it takes two
+	// arguments here.
+	var filePaths []string
+	if len(files) > 0 {
+		filePaths = core.SaveFilesToDisk(as.workDir, files)
 	}
 
 	chatID := as.CurrentSessionID()
@@ -135,13 +142,12 @@ func (as *antigravitySession) Send(prompt string, images []core.ImageAttachment,
 		}
 		fullPrompt += "\n\n[Attached images saved at: " + strings.Join(imageRefs, ", ") + "]"
 	}
-	if len(fileRefs) > 0 {
-		if fullPrompt == "" {
-			fullPrompt = "Please analyze the attached file(s)."
-		}
-		fullPrompt += "\n\n[Attached files saved at: " + strings.Join(fileRefs, ", ") + "]"
+	fullPrompt = core.AppendFileRefs(fullPrompt, filePaths)
+	agyConfigDir := ""
+	if as.permissionBridge != nil {
+		agyConfigDir = as.permissionBridge.AgyConfigDir()
 	}
-	args := as.buildAntigravityArgs(chatID, isResume, as.mode, fullPrompt)
+	args := as.buildAntigravityArgs(chatID, isResume, as.mode, agyConfigDir, fullPrompt)
 	if strings.TrimSpace(as.model) != "" {
 		slog.Warn("antigravitySession: model is configured but ignored because agy does not support --model yet", "model", as.model)
 	}
@@ -169,18 +175,16 @@ func (as *antigravitySession) Send(prompt string, images []core.ImageAttachment,
 	if len(as.extraEnv) > 0 {
 		env = core.MergeEnv(env, as.extraEnv)
 	}
+	if as.permissionBridge != nil {
+		env = core.MergeEnv(env, as.permissionBridge.Env())
+	}
 	cmd.Env = env
 
+	// Keep stdin disconnected: agy --print consumes piped stdin to EOF before
+	// processing the prompt, so an open pipe would deadlock the turn.
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("antigravitySession: stdout pipe: %w", err)
-	}
-	var stdin io.WriteCloser
-	if usesInteractivePermission(as.mode) {
-		stdin, err = cmd.StdinPipe()
-		if err != nil {
-			return fmt.Errorf("antigravitySession: stdin pipe: %w", err)
-		}
 	}
 
 	var stderrBuf bytes.Buffer
@@ -189,27 +193,29 @@ func (as *antigravitySession) Send(prompt string, images []core.ImageAttachment,
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("antigravitySession: start: %w", err)
 	}
-	as.stdinMu.Lock()
-	as.stdin = stdin
-	as.stdinMu.Unlock()
 
 	started = true
 	as.wg.Add(1)
 	go func() {
 		defer cancel()
-		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, fileRefs...), preEntries, time.Now())
+		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, time.Now())
 	}()
 
 	return nil
 }
 
-func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool, mode, fullPrompt string) []string {
+func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool, mode, agyConfigDir, fullPrompt string) []string {
 	// Prepend extra args from cmd so wrappers like "timeout 3600 agy" work.
 	// Keep "-p <prompt>" at the very end because agy consumes the immediate next arg.
 	args := append([]string{}, as.extraArgs...)
+	if agyConfigDir != "" {
+		// Antigravity currently names this compatibility flag --gemini_dir.
+		args = append(args, "--gemini_dir="+agyConfigDir, "--print-timeout=24h")
+	}
 	if isResume {
 		args = append(args, "--conversation", chatID)
 	}
+	args = append(args, "--output-format=stream-json")
 	switch mode {
 	case "yolo":
 		args = append(args, "--dangerously-skip-permissions")
@@ -220,18 +226,21 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	return args
 }
 
-func usesInteractivePermission(mode string) bool {
-	return strings.EqualFold(strings.TrimSpace(mode), "default")
-}
-
 func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries map[string]bool, sendStartedAt time.Time) {
 	defer as.wg.Done()
+	hasResponse := false
+	reportedError := false
+	parser := newAgyOutputParser()
 	defer func() {
 		for _, f := range tempFiles {
 			_ = os.Remove(f)
 		}
 
-		// Detect conversation ID if this was the first turn of a fresh session
+		err := cmd.Wait()
+
+		// Detect conversation ID if this was the first turn of a fresh session.
+		// agy may flush the chat file only while the process is exiting, so wait
+		// for process reaping before scanning the chat directory.
 		if as.CurrentSessionID() == "" {
 			var sid string
 			for attempt := 0; attempt < 15; attempt++ {
@@ -244,7 +253,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			if sid != "" {
 				as.chatID.Store(sid)
 				slog.Debug("antigravitySession: detected session ID", "session_id", sid)
-				// Emit an EventText carrying the session ID back to core
+				// Emit an EventText carrying the session ID back to core.
 				select {
 				case as.events <- core.Event{Type: core.EventText, SessionID: sid}:
 				case <-as.ctx.Done():
@@ -252,20 +261,32 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			}
 		}
 
-		err := cmd.Wait()
 		sid := as.CurrentSessionID()
-		if err != nil {
-			stderrMsg := strings.TrimSpace(stderrBuf.String())
+		stderrMsg := redactAgyStderr(stderrBuf.String(), cmd.Env)
+		var processErr error
+		// Only a nonblank terminal response can override a late process error.
+		if err != nil && !reportedError && !parser.resultHasResponse {
 			if stderrMsg != "" {
-				slog.Error("antigravitySession: process failed", "error", err, "stderr", stderrMsg)
-				select {
-				case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}:
-				case <-as.ctx.Done():
-				}
+				processErr = fmt.Errorf("agy process failed (%w): %s", err, stderrMsg)
+			} else {
+				processErr = fmt.Errorf("agy process failed: %w", err)
+			}
+		} else if !hasResponse && !reportedError && as.ctx.Err() == nil && (parser.resultReceived || ctx.Err() == nil) {
+			if stderrMsg != "" {
+				processErr = fmt.Errorf("agy returned no response: %s", stderrMsg)
+			} else {
+				processErr = fmt.Errorf("agy exited successfully without producing a response")
+			}
+		}
+		if processErr != nil {
+			slog.Error("antigravitySession: process failed", "error", processErr)
+			select {
+			case as.events <- core.Event{Type: core.EventError, Error: processErr}:
+			case <-as.ctx.Done():
 			}
 		}
 
-		// Finalize turn
+		// Finalize turn.
 		select {
 		case as.events <- core.Event{Type: core.EventResult, SessionID: sid, Done: true}:
 		case <-as.ctx.Done():
@@ -277,52 +298,60 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		_ = stdout.Close()
 	}()
 
-	reader := bufio.NewReader(stdout)
-	buf := make([]byte, 1024)
-	permWindow := ""
-
-	for {
-		n, err := reader.Read(buf)
-		if n > 0 {
-			text := string(buf[:n])
-			permWindow += text
-			if len(permWindow) > 4096 {
-				permWindow = permWindow[len(permWindow)-4096:]
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
+	streamFormatDetected := false
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		isStreamEvent, events := parser.parseLine(line)
+		if isStreamEvent {
+			streamFormatDetected = true
+		} else if !streamFormatDetected {
+			// Keep compatibility with wrappers or older CLIs that ignore the
+			// output-format flag and still write plain text.
+			events = []core.Event{{Type: core.EventText, Content: string(line) + "\n"}}
+		} else {
+			continue
+		}
+		for _, event := range events {
+			if event.SessionID != "" {
+				as.chatID.Store(event.SessionID)
 			}
-			if pending, _ := as.permReqID.Load().(string); pending == "" {
-				if prompt, ok := extractPermissionPrompt(permWindow); ok {
-					requestID := fmt.Sprintf("agy-perm-%d", time.Now().UnixNano())
-					as.permReqID.Store(requestID)
-					select {
-					case as.events <- core.Event{
-						Type:         core.EventPermissionRequest,
-						RequestID:    requestID,
-						ToolName:     "terminal_permission",
-						ToolInput:    prompt,
-						ToolInputRaw: map[string]any{"prompt": prompt},
-					}:
-					case <-as.ctx.Done():
-						return
-					}
-				}
+			if event.Type == core.EventError {
+				reportedError = true
+			}
+			if event.Type == core.EventText && strings.TrimSpace(event.Content) != "" {
+				hasResponse = true
 			}
 			select {
-			case as.events <- core.Event{Type: core.EventText, Content: text}:
+			case as.events <- event:
 			case <-as.ctx.Done():
 				return
 			}
 		}
-		if err != nil {
-			if err != io.EOF && !strings.Contains(err.Error(), "file already closed") {
-				slog.Error("antigravitySession: read error", "error", err)
-				select {
-				case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}:
-				case <-as.ctx.Done():
-				}
-			}
-			return
+	}
+	if err := scanner.Err(); err != nil && !strings.Contains(err.Error(), "file already closed") && !parser.resultReceived {
+		reportedError = true
+		slog.Error("antigravitySession: read error", "error", err)
+		select {
+		case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}:
+		case <-as.ctx.Done():
 		}
 	}
+}
+
+func redactAgyStderr(stderr string, env []string) string {
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || value == "" {
+			continue
+		}
+		key = strings.ToUpper(key)
+		if strings.Contains(key, "TOKEN") || strings.Contains(key, "KEY") || strings.Contains(key, "SECRET") || strings.Contains(key, "PASSWORD") {
+			stderr = core.RedactToken(stderr, value)
+		}
+	}
+	return strings.TrimSpace(stderr)
 }
 
 func (as *antigravitySession) detectNewSessionID(preEntries map[string]bool, sendStartedAt time.Time) string {
@@ -401,42 +430,14 @@ func (as *antigravitySession) detectNewSessionID(preEntries map[string]bool, sen
 	return candidates[0].sessionID
 }
 
-func extractPermissionPrompt(text string) (string, bool) {
-	loc := permissionPromptPattern.FindStringIndex(text)
-	if loc == nil {
-		return "", false
-	}
-	prompt := strings.TrimSpace(text[loc[0]:loc[1]])
-	if prompt == "" {
-		return "", false
-	}
-	return prompt, true
-}
-
 func (as *antigravitySession) RespondPermission(requestID string, result core.PermissionResult) error {
 	if !as.alive.Load() {
 		return fmt.Errorf("session is closed")
 	}
-	if pending, _ := as.permReqID.Load().(string); pending != "" && requestID != "" && requestID != pending {
-		return fmt.Errorf("permission request mismatch: got %q, pending %q", requestID, pending)
+	if as.permissionBridge == nil {
+		return fmt.Errorf("antigravity: permission responses are only available in default mode")
 	}
-	as.stdinMu.Lock()
-	defer as.stdinMu.Unlock()
-	if as.stdin == nil {
-		return fmt.Errorf("stdin is not available")
-	}
-	// agy permission prompts accept terminal-style responses.
-	// Keep this conservative until agy exposes a structured permission protocol.
-	reply := "y\n"
-	if strings.EqualFold(result.Behavior, "deny") {
-		reply = "n\n"
-	}
-	_, err := io.WriteString(as.stdin, reply)
-	if err != nil {
-		return fmt.Errorf("write permission response: %w", err)
-	}
-	as.permReqID.Store("")
-	return nil
+	return as.permissionBridge.RespondPermission(requestID, result)
 }
 
 func (as *antigravitySession) Events() <-chan core.Event {
@@ -455,12 +456,9 @@ func (as *antigravitySession) Alive() bool {
 func (as *antigravitySession) Close() error {
 	as.alive.Store(false)
 	as.cancel()
-	as.stdinMu.Lock()
-	if as.stdin != nil {
-		_ = as.stdin.Close()
-		as.stdin = nil
+	if as.permissionBridge != nil {
+		as.permissionBridge.Close()
 	}
-	as.stdinMu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		as.wg.Wait()
