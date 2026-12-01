@@ -929,17 +929,18 @@ imports that work instead of reimplementing it.
   would only move the cliff: a legitimate turn may run for minutes or hours.
   The policy is now completion-driven — a reply that leaves prompts pending is an
   acknowledgement, the turn ends when the **last** pending prompt answers, and
-  the only wall-clock bound is the per-turn `timeout_mins` (default 15 min, raise
-  it for hour-long work). That deadline is measured from turn start and steers do
-  not extend it, so a steered turn still has to fit inside it. A short 45 s settle window survives in exactly one
+  the only wall-clock bound is a configured per-turn `timeout_mins` (unset —
+  today's default — means no adapter-local bound at all; see the later bullet). A
+  configured deadline is measured from turn start and steers do not extend it, so
+  a steered turn still has to fit inside it. A short 45 s settle window survives in exactly one
   place: after an operator `session/cancel`. It does not delay `/stop` (the
   engine settles that itself); it bounds the phantom pending prompt, which would
   otherwise swallow the *next* message as a mid-turn injection into an aborted
   turn. A message sent between the cancel and its reply inherits the rest of that
   window. Tests: `TestAgyACP_SupersededReplyKeepsTheTurnOpen` (no `EventResult`
   before the answering prompt replies), `TestAgyACPCancelSettleWindow`,
-  `TestAgyACPStalledSupplementHasBoundedResult` (now asserts the turn keeps its
-  per-turn deadline). Live proof with the cheap `gemini-4-hydrogen-low` and
+  `TestAgyACPStalledSupplementHasBoundedResult` (asserts no deadline is armed
+  until the test forces one). Live proof with the cheap `gemini-4-hydrogen-low` and
   `timeout_mins = 10`: a 150 s tool turn steered at 11 s completed at 167 s with
   the steered answer; a plain 165 s turn completed; a cancel 8 s in settled
   immediately and the next turn on the same conversation answered normally.
@@ -1032,15 +1033,22 @@ imports that work instead of reimplementing it.
   `TestSteerBusyMessage_DeferredFallsThroughToTheQueue`,
   `TestSteerBusyMessage_UnsupportedKeepsTheHint`,
   `TestCmdSteer_DeferredQueuesTheGuidance`.
-- **The turn cap is an idle window, not a hard 15 minutes (2026-12-01)**: with no
-  `timeout_mins`, an agy turn is bounded by **30 minutes of no ACP traffic**;
-  every frame (thought, tool, usage, prompt reply) refreshes it, so long working
-  turns are not fenced. This is a *silence detector*, not a duration cap: a
-  backend that keeps streaming keepalives while wedged is not caught, and with no
-  `timeout_mins` a turn has no upper bound at all — configure it when you want
-  one. A configured `timeout_mins` remains a hard per-turn cap, and a `/stop`
-  settle window is pinned so in-flight frames cannot extend it. Tests:
-  `TestAgyACP_IdleWindowRefreshesOnTraffic`, `TestAgyACP_ConfiguredTimeoutIsHard`.
+- **No fence of its own; a configured cap is the only per-turn bound
+  (2026-12-01)**: with no `timeout_mins` an agy turn is **unbounded**, the same
+  policy as pi, codex, claude, grok, gemini and kimi, whose turns carry no
+  deadline either. The engine's `idle_timeout_mins` (default 2 h per project, `0`
+  disables) is the single silence guard for every lane; `max_turn_time_mins`
+  (default `0` = off) is the project-wide ceiling if you want a hard one. With
+  all three unset an unconfigured turn has no bound at all — the same trade the
+  other lanes make. This replaces, and is
+  narrower than, the 30-minute "no ACP traffic" idle window — itself a
+  replacement for a hard 15-minute cap: both bounded a *working* turn, and the
+  30-minute one fenced an hour-long Neon evaluation whose last ACP frame was 30
+  minutes before it finished, surfacing as `antigravity ACP prompt timed out
+  before a terminal response`. A configured `timeout_mins` stays a hard per-turn
+  cap, and a `/stop` settle window is still pinned so in-flight frames cannot
+  extend it. Tests: `TestAgyACP_NoDefaultTurnFence`,
+  `TestAgyACP_ConfiguredTimeoutIsHard`.
 - **Residual risk**: the permission-hook installation inside a launchd-run
   bridge is still unverified (the hook entry point itself answers correctly). The
   ACP handshake, keyring auth, model/effort application, and steering were
