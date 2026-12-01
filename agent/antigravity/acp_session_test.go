@@ -311,6 +311,26 @@ func TestAgyACPRejectedPromptReturnsToQueueWithoutFailingOriginal(t *testing.T) 
 	nextAgyACPEvent(t, s, core.EventResult)
 }
 
+func TestAgyACP_LiveReasoningEffortSwitchesTheRunningSession(t *testing.T) {
+	s := startAgyACPFixture(t)
+	live, ok := s.(core.LiveReasoningEffortSwitcher)
+	if !ok {
+		t.Fatal("agy ACP session must apply an effort change live; the engine keeps the conversation for it")
+	}
+	if !live.SetLiveReasoningEffort("xhigh") {
+		t.Fatal("SetLiveReasoningEffort(xhigh) = false, want the running session to accept it")
+	}
+	if live.SetLiveReasoningEffort("  ") {
+		t.Fatal("an empty effort must be rejected")
+	}
+	if err := s.(interface{ Close() error }).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if live.SetLiveReasoningEffort("low") {
+		t.Fatal("a closed session must reject an effort change")
+	}
+}
+
 func TestAgyACPOptionalStartupCompatibility(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, model, effort, reply string

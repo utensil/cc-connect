@@ -17415,6 +17415,46 @@ func (a *stubModelOnlyAgent) AvailableModels(context.Context) []ModelOption {
 	return []ModelOption{{Name: "gemini-3.1-pro-preview"}}
 }
 
+func TestCmdAgent_SwitchesToAntigravity(t *testing.T) {
+	// antigravity is the agy lane; `/agent antigravity` must pass the allowlist
+	// and hand the switchable agent its own per-backend options.
+	var gotOpts map[string]any
+	RegisterAgent("antigravity", func(opts map[string]any) (Agent, error) {
+		gotOpts = opts
+		return &stubModelModeAgent{model: "gemini-4-neon"}, nil
+	})
+
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDefaultAgentConfig("codex", map[string]any{
+		"work_dir": "/tmp",
+		"agents": map[string]any{
+			"antigravity": map[string]any{
+				"work_dir": "/tmp",
+				"model":    "gemini-4-neon",
+				"cmd":      "/Users/example/.local/bin/agy",
+				"env":      map[string]any{"AGY_ADC_AUTH": "1"},
+			},
+		},
+	}, nil, "")
+
+	e.cmdAgent(p, &Message{SessionKey: "test:agy", ReplyCtx: "ctx"}, []string{"antigravity", "gemini-4-carbon"})
+
+	s := e.sessions.GetOrCreateActive("test:agy")
+	if got := s.GetAgentOverride(); got != "antigravity" {
+		t.Fatalf("agent override = %q, want antigravity", got)
+	}
+	if got := s.GetModelOverride(); got != "gemini-4-carbon" {
+		t.Fatalf("model override = %q, want gemini-4-carbon", got)
+	}
+	if gotOpts["cmd"] != "/Users/example/.local/bin/agy" {
+		t.Fatalf("antigravity options not applied, got %v", gotOpts)
+	}
+	if len(p.sent) != 1 || !strings.Contains(p.sent[0], "gemini-4-carbon") {
+		t.Fatalf("reply = %q, want it to mention the model", p.sent)
+	}
+}
+
 // gemini exposes no reasoning-effort control, so the trailing reasoning arg must
 // be rejected before anything is applied - and the agent switch must not happen.
 func TestCmdAgent_RejectsReasoningForAgentsWithoutIt(t *testing.T) {

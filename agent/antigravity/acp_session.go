@@ -111,6 +111,8 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
 		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
 	}
+	s.effort = effort
+
 	args := append(append([]string{}, extraArgs...), "acp")
 	switch mode {
 	case "yolo":
@@ -191,6 +193,40 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 		}
 	}
 	return nil
+}
+
+var (
+	_ core.SessionSteerer              = (*agyACPSession)(nil)
+	_ core.LiveReasoningEffortSwitcher = (*agyACPSession)(nil)
+)
+
+// SetLiveReasoningEffort applies a new thought level to the live conversation.
+// The fork keeps the session when only the effort changes
+// (PreservesSessionOnReasoningEffortChange), so this is what makes that promise
+// true; without it the old level would stay in effect until the process died.
+func (s *agyACPSession) SetLiveReasoningEffort(effort string) bool {
+	effort = strings.TrimSpace(effort)
+	if effort == "" || !s.Alive() {
+		return false
+	}
+	s.stateMu.Lock()
+	sid := s.CurrentSessionID()
+	ready := s.ready
+	s.stateMu.Unlock()
+	if !ready || sid == "" {
+		return false
+	}
+	if err := s.setACPOption("session/set_config_option", map[string]any{
+		"sessionId": sid,
+		"configId":  "thought_level",
+		"value":     effort,
+	}, false); err != nil {
+		return false
+	}
+	s.stateMu.Lock()
+	s.effort = effort
+	s.stateMu.Unlock()
+	return true
 }
 
 func (s *agyACPSession) setACPOption(method string, params map[string]any, optional bool) error {

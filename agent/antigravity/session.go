@@ -26,6 +26,7 @@ type antigravitySession struct {
 	extraArgs        []string // extra args from cmd, prepended before agy args
 	workDir          string
 	model            string
+	effort           string
 	mode             string
 	timeout          time.Duration
 	extraEnv         []string
@@ -148,9 +149,6 @@ func (as *antigravitySession) Send(prompt string, images []core.ImageAttachment,
 		agyConfigDir = as.permissionBridge.AgyConfigDir()
 	}
 	args := as.buildAntigravityArgs(chatID, isResume, as.mode, agyConfigDir, fullPrompt)
-	if strings.TrimSpace(as.model) != "" {
-		slog.Warn("antigravitySession: model is configured but ignored because agy does not support --model yet", "model", as.model)
-	}
 
 	var ctx context.Context
 	var cancel context.CancelFunc
@@ -216,6 +214,14 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 		args = append(args, "--conversation", chatID)
 	}
 	args = append(args, "--output-format=stream-json")
+	if model := strings.TrimSpace(as.model); model != "" {
+		// agy accepts a base slug here; an effort-suffixed slug works too as long
+		// as --effort is not set to a different level.
+		args = append(args, "--model", model)
+	}
+	if effort := strings.TrimSpace(as.effort); effort != "" {
+		args = append(args, "--effort", effort)
+	}
 	switch mode {
 	case "yolo":
 		args = append(args, "--dangerously-skip-permissions")

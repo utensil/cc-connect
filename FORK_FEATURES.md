@@ -504,7 +504,7 @@ the upstream link before removing any fork delta.
 
 ### Session-scoped /agent and /path switching
 
-`/agent <codex|claude|claudecode|pi|grok|gemini|reset> [absolute-path]` switches the
+`/agent <codex|claude|claudecode|pi|grok|gemini|antigravity|reset> [absolute-path]` switches the
 current session's agent type; `/path <absolute-path|reset>` switches the
 current session's work dir. Both are per-session overrides persisted on the
 `Session` row (`agent_override`, `work_dir_override`) and are restored by
@@ -878,6 +878,39 @@ imports that work instead of reimplementing it.
   helper process rather than a real CLI. `CC_AGY_LIVE_BINARY=<path> go test
   ./agent/antigravity -run TestAgyACP` is the env-gated live check and is the
   intended smoke once `agy` is installed and signed in.
+- **Fork deltas on top of the import (2026-12-01)**:
+  - `antigravity` joined the `/agent` allowlist, so an existing codex/pi session
+    can switch with `/agent antigravity [path] [model]`. The allowlist lives in
+    `allowedAgentTypes()` and the `/help`, usage, and invalid-agent strings are
+    updated in all five languages.
+  - `AvailableModels` now asks the CLI (`agy models --output-format json`, then
+    the plain listing) instead of serving the stale hardcoded list; precedence is
+    configured provider models → CLI catalogue (cached on the first non-empty
+    answer, cleared by a provider or `/path` change) → Gemini API list →
+    a static catalogue of the documented Gemini 4 families. The catalogue is
+    discovery only: `model = ""` follows the plan default, which for eligible
+    plans is Gemini 4 Neon.
+  - `agent/antigravity` implements `core.SessionModelStarter` (an explicit
+    per-session model outranks the configured and provider model) and
+    `ReasoningEffortSwitcher` (`low|medium|high|xhigh`; `max` is refused by agy,
+    so it is normalised to `xhigh`). Both transports now honour them: the
+    headless path finally passes the `--model`/`--effort` flags it always
+    supported, and the ACP path applies them at `session/new` and, for effort,
+    live through `SetLiveReasoningEffort` (`session/set_config_option`
+    `thought_level`). `PreservesSessionOnReasoningEffortChange` is therefore
+    true on both: agy resumes a conversation by id, and the new level is applied
+    to the same conversation.
+  - Tests: `TestCmdAgent_SwitchesToAntigravity` (`core` allowlist + per-type
+    options + model arg), `TestParseAgyModelJSON`, `TestParseAgyModelListing`,
+    `TestAvailableModels_DiscoversFromTheCLI`,
+    `TestAvailableModels_FallsBackToTheStaticCatalogue` (a failure is not
+    cached), `TestAvailableModels_PrefersConfiguredProviders`,
+    `TestEffectiveSessionModel`, `TestReasoningEffortSwitcher`.
+  - Residual risk: the `agy models` payload shape is parsed from slugs only, so
+    an unexpected format degrades to the static catalogue. A Gemini-API fallback
+    answer is used but deliberately not cached, so a CLI that starts working is
+    still picked up. `--effort` is accepted per model, so an effort level a
+    specific model does not offer is rejected by the CLI for that turn.
 - **Residual risk**: no live `agy` run has been executed from this fork yet
   (`agy` is not installed on the deploy host as of 2026-12-01), so the ACP
   handshake against a real binary, keyring auth from a launchd context, and the
