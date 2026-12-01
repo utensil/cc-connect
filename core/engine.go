@@ -8729,11 +8729,12 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 }
 
 // allowedAgentTypes lists the agent types a session may switch to via /agent.
-// Extends upstream's codex|claudecode allowlist with pi and grok (fork
+// Extends upstream's codex|claudecode allowlist with pi, grok, and gemini (fork
 // features); the set is the registered agent types that make sense to multiplex
-// on one bot.
+// on one bot. This slice is the single source of truth — do not repeat it in
+// the cmdAgent switch or its doc comment.
 func allowedAgentTypes() []string {
-	return []string{"codex", "claudecode", "pi", "grok"}
+	return []string{"codex", "claudecode", "pi", "grok", "gemini"}
 }
 
 func isAllowedAgentType(target string) bool {
@@ -8746,7 +8747,8 @@ func isAllowedAgentType(target string) bool {
 }
 
 // cmdAgent views or switches the current session's agent type and optional
-// work dir. Usage: /agent [codex|claude|claudecode|pi|grok|reset] [absolute-path]
+// work dir. Usage: /agent [codex|claude|claudecode|pi|grok|gemini|reset]
+// [absolute-path]
 func (e *Engine) cmdAgent(p Platform, msg *Message, args []string) {
 	baseAgent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
@@ -8778,11 +8780,9 @@ func (e *Engine) cmdAgent(p Platform, msg *Message, args []string) {
 	}
 
 	target := normalizeAgentName(args[0])
-	switch target {
-	case "reset":
+	if target == "reset" {
 		target = ""
-	case "codex", "claudecode", "pi", "grok":
-	default:
+	} else if !isAllowedAgentType(target) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgAgentInvalid, args[0]))
 		return
 	}
