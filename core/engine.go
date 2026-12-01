@@ -8734,7 +8734,7 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 // on one bot. This slice is the single source of truth — do not repeat it in
 // the cmdAgent switch or its doc comment.
 func allowedAgentTypes() []string {
-	return []string{"codex", "claudecode", "pi", "grok", "gemini"}
+	return []string{"codex", "claudecode", "pi", "grok", "gemini", "antigravity"}
 }
 
 func isAllowedAgentType(target string) bool {
@@ -8747,7 +8747,7 @@ func isAllowedAgentType(target string) bool {
 }
 
 // cmdAgent views or switches the current session's agent type and optional
-// work dir. Usage: /agent [codex|claude|claudecode|pi|grok|gemini|reset]
+// work dir. Usage: /agent [codex|claude|claudecode|pi|grok|gemini|antigravity|reset]
 // [absolute-path]
 func (e *Engine) cmdAgent(p Platform, msg *Message, args []string) {
 	baseAgent, sessions, interactiveKey, err := e.commandContext(p, msg)

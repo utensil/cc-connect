@@ -2341,8 +2341,24 @@ app_secret = "your-feishu-app-secret"
 # - "yolo":      Auto-approve all tool calls (--dangerously-skip-permissions) / 自动批准所有工具调用
 # - "plan":      Read-only plan mode with terminal sandbox constraints (--sandbox) / 只读沙箱规划模式
 #
-# Optional: specify a model / 可选：指定模型
-# model = "gemini-3.1-pro-preview"
+# Optional: model and reasoning effort / 可选：模型与推理强度
+# - model = "" follows the plan default, which on eligible plans is Gemini 4 Neon.
+#   `/model` lists what `agy models` reports for your account; copy a slug exactly
+#   as it prints (agy also accepts effort-suffixed slugs). Prefer leaving it empty
+#   over pinning a slug your plan may change.
+# - reasoning_effort = "low" | "medium" | "high" | "xhigh". `max` is refused by
+#   agy on every model; Gemini 4 Neon supports all four levels.
+# - model = "" 表示跟随计划默认（符合条件时即 Gemini 4 Neon）。`/model` 会列出
+#   `agy models` 为当前账号上报的模型，请照抄它打印的 slug（agy 也接受带推理档
+#   后缀的 slug）；建议留空，不要把可能随计划变化的 slug 写死。
+# - reasoning_effort = "low" | "medium" | "high" | "xhigh"；agy 在所有模型上都拒绝
+#   `max`，Gemini 4 Neon 支持这四档。
+# model = "gemini-4-neon"
+# reasoning_effort = "xhigh"
+#
+# Any existing project can also switch per session:
+# `/agent antigravity [path] [model]`.
+# 已有项目也可按会话切换：`/agent antigravity [路径] [模型]`。
 #
 # # Provider with API key / 使用 API Key 的 Provider
 # [[projects.agent.providers]]

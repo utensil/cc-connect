@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -40,8 +41,12 @@ type Agent struct {
 	timeout      time.Duration
 	providers    []core.ProviderConfig
 	activeIdx    int
-	sessionEnv   []string
-	mu           sync.RWMutex
+
+	// discoveredModels caches the first non-empty catalog the CLI reported for
+	// this agent. An empty answer is never stored, so a failed probe is retried.
+	discoveredModels []core.ModelOption
+	sessionEnv       []string
+	mu               sync.RWMutex
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -50,7 +55,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir = "."
 	}
 	model, _ := opts["model"].(string)
-	effort, _ := opts["reasoning_effort"].(string)
+	effort := normalizeEffort(opts["reasoning_effort"])
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "agy")
@@ -107,6 +112,8 @@ func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.workDir = dir
+	// The workspace's own .agents config can change what the CLI reports.
+	a.discoveredModels = nil
 	slog.Info("antigravity: work_dir changed", "work_dir", dir)
 }
 
@@ -139,14 +146,159 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
-	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+	if models := a.cachedCatalog(ctx); len(models) > 0 {
 		return models
 	}
+	return antigravityFallbackModels()
+}
+
+// cachedCatalog returns the catalog the installed CLI reports for the signed-in
+// account (`agy models`), which is the only source that knows about plan-gated
+// and effort-suffixed slugs. An empty answer is never cached, so a failure is
+// retried on the next call; a provider or work-dir change clears the cache
+// because it changes what the CLI would report.
+func (a *Agent) cachedCatalog(ctx context.Context) []core.ModelOption {
+	a.mu.RLock()
+	cached := a.discoveredModels
+	a.mu.RUnlock()
+	if len(cached) > 0 {
+		return cached
+	}
+
+	models := a.discoverModelsFromCLI(ctx)
+	if len(models) == 0 {
+		// The API list is a fallback only: it includes ids agy may not accept, so
+		// caching it would shadow a later working CLI probe.
+		return a.fetchModelsFromAPI(ctx)
+	}
+
+	a.mu.Lock()
+	a.discoveredModels = models
+	a.mu.Unlock()
+	return models
+}
+
+// discoverModelsFromCLI runs `agy models --output-format json` and falls back to
+// parsing the plain listing, whose first column is the slug `--model` accepts.
+func (a *Agent) discoverModelsFromCLI(ctx context.Context) []core.ModelOption {
+	a.mu.RLock()
+	cmd := a.cmd
+	extraArgs := append([]string{}, a.cliExtraArgs...)
+	workDir := a.workDir
+	extraEnv := append([]string(nil), a.configEnv...)
+	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	extraEnv = append(extraEnv, a.sessionEnv...)
+	a.mu.RUnlock()
+
+	run := func(args []string) ([]byte, error) {
+		c := exec.CommandContext(ctx, cmd, append(append([]string{}, extraArgs...), args...)...)
+		c.Dir = workDir
+		c.Env = core.MergeEnv(os.Environ(), extraEnv)
+		return c.Output()
+	}
+
+	if out, err := run([]string{"models", "--output-format", "json"}); err == nil {
+		if models := parseAgyModelJSON(out); len(models) > 0 {
+			return models
+		}
+	}
+	out, err := run([]string{"models"})
+	if err != nil {
+		slog.Debug("antigravity: model discovery failed", "cmd", cmd, "error", err)
+		return nil
+	}
+	return parseAgyModelListing(string(out))
+}
+
+// parseAgyModelJSON accepts the shapes the CLI may emit: a bare array of records
+// or an object wrapping one. Only slug-bearing fields are read, so a display
+// name never becomes an id `/model <id>` cannot resolve.
+func parseAgyModelJSON(data []byte) []core.ModelOption {
+	type record struct {
+		Slug        string `json:"slug"`
+		ModelID     string `json:"modelId"`
+		ID          string `json:"id"`
+		DisplayName string `json:"displayName"`
+		Description string `json:"description"`
+	}
+	var records []record
+	if err := json.Unmarshal(data, &records); err != nil {
+		var wrap struct {
+			Models []record `json:"models"`
+		}
+		if json.Unmarshal(data, &wrap) != nil {
+			return nil
+		}
+		records = wrap.Models
+	}
+
+	seen := make(map[string]bool, len(records))
+	models := make([]core.ModelOption, 0, len(records))
+	for _, r := range records {
+		name := firstNonEmpty(r.Slug, r.ModelID, r.ID)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		models = append(models, core.ModelOption{
+			Name: name,
+			Desc: firstNonEmpty(r.DisplayName, r.Description),
+		})
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	return models
+}
+
+// modelSlugPattern matches `agy`'s model slugs, e.g. gemini-4-neon-xhigh.
+var modelSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*[a-z0-9]$`)
+
+// parseAgyModelListing reads the plain `agy models` table: one model per line,
+// slug first, display name after it.
+func parseAgyModelListing(out string) []core.ModelOption {
+	seen := map[string]bool{}
+	var models []core.ModelOption
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		slug := fields[0]
+		if strings.HasSuffix(line, ":") || !modelSlugPattern.MatchString(slug) || seen[slug] {
+			continue
+		}
+		// A row of prose is not a model row.
+		if len(fields) == 1 && !strings.ContainsAny(slug, "-.") && !strings.ContainsAny(slug, "0123456789") {
+			continue
+		}
+		seen[slug] = true
+		desc := strings.TrimSpace(strings.Join(fields[1:], " "))
+		models = append(models, core.ModelOption{Name: slug, Desc: desc})
+	}
+	return models
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// antigravityFallbackModels mirrors the model families Antigravity documents for
+// paid plans, minus the legacy slugs it retires. It is a catalogue, not a
+// default: which model runs is decided by the configured `model` option (empty =
+// the CLI's own plan default, which for eligible plans is Gemini 4 Neon).
+func antigravityFallbackModels() []core.ModelOption {
 	return []core.ModelOption{
-		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
-		{Name: "gemini-3-flash-preview", Desc: "Gemini 3 Flash Preview"},
-		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
-		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
+		{Name: "gemini-4-neon", Desc: "Gemini 4 Neon"},
+		{Name: "gemini-4-carbon", Desc: "Gemini 4 Carbon"},
+		{Name: "gemini-4-argon", Desc: "Gemini 4 Argon"},
+		{Name: "gemini-4-hydrogen", Desc: "Gemini 4 Hydrogen"},
+		{Name: "gemini-3.8-flash", Desc: "Gemini 3.8 Flash"},
 	}
 }
 
@@ -203,9 +355,23 @@ func (a *Agent) SetSessionEnv(env []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.sessionEnv = env
+	// sessionEnv is part of the discovery probe environment.
+	a.discoveredModels = nil
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "")
+}
+
+// StartSessionWithModel resumes one conversation with a model override. The
+// engine only accepts a session-scoped `/model` or `/agent <type> <model>`
+// choice when the agent implements this interface; with ModelSwitcher alone the
+// override would be stored and silently dropped at spawn.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
 	effort := a.effort
@@ -217,17 +383,35 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
+	providerModel := ""
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		providerModel = a.providers[a.activeIdx].Model
 	}
+	model = effectiveSessionModel(model, providerModel, modelOverride)
 	a.mu.Unlock()
 
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
 		return newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
 	}
-	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, mode, sessionID, extraEnv, timeout)
+	sess, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, mode, sessionID, extraEnv, timeout)
+	if err != nil {
+		return nil, err
+	}
+	sess.effort = effort
+	return sess, nil
+}
+
+// effectiveSessionModel resolves which model a session starts on: an explicit
+// per-session choice wins, then the active provider's model, then the configured
+// `model` (empty means "whatever the CLI's plan defaults to").
+func effectiveSessionModel(configured, providerModel, override string) string {
+	if override = strings.TrimSpace(override); override != "" {
+		return override
+	}
+	if providerModel = strings.TrimSpace(providerModel); providerModel != "" {
+		return providerModel
+	}
+	return strings.TrimSpace(configured)
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
@@ -297,6 +481,54 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	}
 }
 
+// normalizeEffort maps a configured value onto agy's effort vocabulary. `max` is
+// refused by agy on every model, so it degrades to the highest supported level
+// instead of failing every turn.
+func normalizeEffort(raw any) string {
+	value, _ := raw.(string)
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case "", "low", "medium", "high", "xhigh":
+		return value
+	case "max", "extra", "extra-high", "extrahigh", "highest":
+		return "xhigh"
+	case "minimal", "min", "none", "off":
+		return "low"
+	default:
+		slog.Warn("antigravity: unknown reasoning_effort, ignoring", "value", value)
+		return ""
+	}
+}
+
+// ── ReasoningEffortSwitcher ─────────────────────────────────────
+//
+// agy takes the level at process start (`--effort`, or `thought_level` over
+// ACP), and a conversation is resumed by id, so a change survives by
+// re-creating the session with the same conversation id.
+//
+// `max` is omitted deliberately: agy refuses it on every model.
+
+func (a *Agent) SetReasoningEffort(effort string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.effort = strings.ToLower(strings.TrimSpace(effort))
+	slog.Info("antigravity: reasoning effort changed", "effort", a.effort)
+}
+
+func (a *Agent) GetReasoningEffort() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.effort
+}
+
+func (a *Agent) AvailableReasoningEfforts() []string {
+	return []string{"low", "medium", "high", "xhigh"}
+}
+
+// PreservesSessionOnReasoningEffortChange: agy resumes a conversation by id, so
+// the engine may keep it when only the effort level changes.
+func (a *Agent) PreservesSessionOnReasoningEffortChange() bool { return true }
+
 func (a *Agent) CommandDirs() []string {
 	absDir, err := filepath.Abs(a.workDir)
 	if err != nil {
@@ -343,6 +575,9 @@ func (a *Agent) SetProviders(providers []core.ProviderConfig) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.providers = providers
+	// The probe environment follows the active provider, so a stale catalog can
+	// list models the new backend cannot serve.
+	a.discoveredModels = nil
 }
 
 func (a *Agent) SetActiveProvider(name string) bool {
@@ -350,12 +585,14 @@ func (a *Agent) SetActiveProvider(name string) bool {
 	defer a.mu.Unlock()
 	if name == "" {
 		a.activeIdx = -1
+		a.discoveredModels = nil
 		slog.Info("antigravity: provider cleared")
 		return true
 	}
 	for i, p := range a.providers {
 		if p.Name == name {
 			a.activeIdx = i
+			a.discoveredModels = nil
 			slog.Info("antigravity: provider switched", "provider", name)
 			return true
 		}
