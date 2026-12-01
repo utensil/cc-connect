@@ -636,9 +636,23 @@ type AgentSessionCanceller interface {
 // append additional user guidance to the current in-flight task without
 // starting a new task. Backends should map this to their native same-turn
 // steering semantics when available.
+//
+// Delivery semantics: Steer returns once the guidance has been handed to the
+// backend, never when the turn completes. Waiting for a turn-level reply blocks
+// the engine's message path (which is what made agy's steers lag or turn into
+// queued messages) and is not what this contract means.
+//
+// A backend that cannot accept guidance right now (a permission prompt is
+// pending, or a previous steer is still unsettled) returns ErrSteerDeferred, so
+// the engine can queue the message quietly instead of telling the user to retype
+// it as an explicit command.
 type SessionSteerer interface {
 	Steer(prompt string) error
 }
+
+// ErrSteerDeferred signals "not now, keep it for the next turn" rather than a
+// failure: the message is preserved and must not be reported as a steer error.
+var ErrSteerDeferred = errors.New("steering is not available until the current step settles")
 
 // CommandProvider is an optional interface for agents that expose custom slash
 // commands via local files (e.g. .claude/commands/*.md). The engine scans the

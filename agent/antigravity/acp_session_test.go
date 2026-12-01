@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -397,9 +398,9 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 		acp.stateMu.Lock()
 		settled := acp.usage.InputTokens == 100
 		if settled {
-			// A superseded reply must leave the turn on its original per-turn
-			// deadline (default 15m here), not a short settlement window: a real
-			// turn may legitimately run for minutes or hours.
+			// A superseded reply must leave the turn on its original deadline (the
+			// idle window here), not a short settlement window: a real turn may
+			// legitimately run for minutes or hours.
 			if remaining := time.Until(acp.turnDeadline); remaining < 10*time.Minute {
 				acp.stateMu.Unlock()
 				t.Fatalf("superseded reply shrank the turn deadline to %v", remaining)
@@ -1284,5 +1285,158 @@ func TestAgent_ValidateSessionRuntime(t *testing.T) {
 	}
 	if err := probe.ValidateSessionRuntime("gemini-9", ""); err == nil {
 		t.Fatal("unknown model must be refused against the probed catalogue")
+	}
+}
+
+// Steer must use delivery semantics: return as soon as the prompt is written.
+// Waiting for the prompt reply blocks the engine for the whole turn, which is
+// what turned steers into queued "please use /steer" messages in production.
+func TestAgyACP_SteerReturnsBeforeTheTurnEnds(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("first", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+
+	// "slow-second" makes the fixture answer the injected prompt 700 ms later: with
+	// the old wait-for-reply behaviour Steer would block for that long.
+	started := time.Now()
+	if err := s.(core.SessionSteerer).Steer("slow-second"); err != nil {
+		t.Fatalf("steer: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("Steer blocked for %v; it must return once the prompt is delivered", elapsed)
+	}
+
+	// The injected prompt still settles the turn in order.
+	if got := nextAgyACPEvent(t, s, core.EventText); got.Content != "SECOND8767" {
+		t.Fatalf("steered answer = %q", got.Content)
+	}
+	if got := nextAgyACPEvent(t, s, core.EventResult); !got.Done {
+		t.Fatalf("missing terminal result: %+v", got)
+	}
+}
+
+// A steer that arrives while a permission prompt is pending cannot be delivered;
+// the engine must be told to keep the message for the next turn.
+func TestAgyACP_SteerWhilePermissionPendingIsDeferred(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("permission", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Wait for the permission request to be registered.
+	acp := s.(*agyACPSession)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		acp.stateMu.Lock()
+		pending := len(acp.permissions)
+		acp.stateMu.Unlock()
+		if pending > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("permission request never arrived")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := s.(core.SessionSteerer).Steer("during-permission"); !errors.Is(err, core.ErrSteerDeferred) {
+		t.Fatalf("Steer during a permission prompt = %v, want ErrSteerDeferred", err)
+	}
+}
+
+// Two steers in flight would race agy's supersession order, so the second one is
+// deferred instead of interleaved.
+func TestAgyACP_SecondSteerIsDeferred(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("first", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	steerer := s.(core.SessionSteerer)
+	// The first steer's reply is delayed (slow-second), so the latch is certainly
+	// still set when the second steer arrives.
+	if err := steerer.Steer("slow-second"); err != nil {
+		t.Fatalf("first steer: %v", err)
+	}
+	if err := steerer.Steer("third"); !errors.Is(err, core.ErrSteerDeferred) {
+		t.Fatalf("second steer = %v, want ErrSteerDeferred", err)
+	}
+}
+
+// With no timeout_mins the turn is bounded by an idle window that ACP traffic
+// refreshes, instead of the old hard 15-minute fence.
+func TestAgyACP_IdleWindowRefreshesOnTraffic(t *testing.T) {
+	s := startAgyACPFixture(t)
+	acp := s.(*agyACPSession)
+	if err := s.Send("first", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+
+	acp.stateMu.Lock()
+	before := time.Until(acp.turnDeadline)
+	// Pretend the turn is nearly expired, then let a real frame arrive.
+	acp.armTurnDeadline(time.Minute, false)
+	acp.stateMu.Unlock()
+	if before <= 0 || before < 25*time.Minute {
+		t.Fatalf("default deadline = %v, want the ~30m idle window", before)
+	}
+
+	acp.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tick"}}}}`))
+
+	acp.stateMu.Lock()
+	after := time.Until(acp.turnDeadline)
+	acp.stateMu.Unlock()
+	if after < 25*time.Minute {
+		t.Fatalf("deadline was not refreshed by a frame: before=%v after=%v", before, after)
+	}
+}
+
+// After /stop the settle window is pinned: in-flight frames must not push the
+// deadline back out to the idle window.
+func TestAgyACP_CancelSettleWindowIsNotExtendedByTraffic(t *testing.T) {
+	s := startAgyACPFixture(t)
+	acp := s.(*agyACPSession)
+	if err := s.Send("first", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	if c, ok := s.(core.AgentSessionCanceller); ok {
+		_ = c.CancelTurn()
+	} else {
+		t.Fatal("session must implement core.AgentSessionCanceller")
+	}
+	acp.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}}}}`))
+	acp.stateMu.Lock()
+	remaining := time.Until(acp.turnDeadline)
+	acp.stateMu.Unlock()
+	if remaining <= 0 || remaining > agyACPStallSettleTimeout+time.Second {
+		t.Fatalf("settle deadline = %v, want it pinned to <= %v despite frames", remaining, agyACPStallSettleTimeout)
+	}
+}
+
+// A configured per-turn timeout stays a HARD cap: traffic must not extend it.
+func TestAgyACP_ConfiguredTimeoutIsHard(t *testing.T) {
+	s := startAgyACPFixture(t)
+	acp := s.(*agyACPSession)
+	acp.stateMu.Lock()
+	acp.timeout = 2 * time.Hour
+	acp.stateMu.Unlock()
+	if err := s.Send("first", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+
+	acp.stateMu.Lock()
+	hard := acp.turnDeadline
+	acp.turnDeadline = time.Now().Add(time.Minute)
+	pinned := acp.turnDeadline
+	acp.stateMu.Unlock()
+	acp.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tick"}}}}`))
+	acp.stateMu.Lock()
+	got := acp.turnDeadline
+	acp.stateMu.Unlock()
+	if !got.Equal(pinned) {
+		t.Fatalf("hard cap moved (was %v, configured turn %v, now %v)", pinned, hard, got)
 	}
 }

@@ -1001,6 +1001,31 @@ imports that work instead of reimplementing it.
   `TestGetUsageRunsTheProbeAndParses` (pins the argv),
   `TestGetUsageSurfacesCliFailure` (first stderr line only),
   `TestGetUsageDoesNotSpawnForShortDeadlines` (footer path).
+- **Steering uses delivery semantics (2026-12-01)**: agy's `Steer` no longer
+  waits for the injected prompt's terminal reply. agy only answers an injected
+  prompt when the turn finishes (or when a newer prompt supersedes it), so
+  waiting blocked the engine's message path: a 15-minute turn meant an
+  acknowledgement 15 minutes late, later follow-ups raced the supersession order,
+  and a fenced turn turned every waiting steer into a queued "please use
+  `/steer`" message. It now writes the prompt and returns, which is what pi
+  (`type=steer` RPC), codex (`turn/steer` + `expectedTurnId` ack) and grok
+  (`promptAsync`) already do — see the contract note on `core.SessionSteerer`.
+  A steer that cannot be delivered *right now* returns the new
+  `core.ErrSteerDeferred`: a permission/question prompt is pending, or a previous
+  steer is still unsettled (agy supersedes the older prompt, so two in flight
+  race the acknowledgement order; the engine serialises them instead).
+  Tests: `TestAgyACP_SteerReturnsBeforeTheTurnEnds`,
+  `TestAgyACP_SteerWhilePermissionPendingIsDeferred`,
+  `TestAgyACP_SecondSteerIsDeferred`.
+- **The turn cap is an idle window, not a hard 15 minutes (2026-12-01)**: with no
+  `timeout_mins`, an agy turn is bounded by **30 minutes of no ACP traffic**;
+  every frame (thought, tool, usage, prompt reply) refreshes it, so long working
+  turns are not fenced. This is a *silence detector*, not a duration cap: a
+  backend that keeps streaming keepalives while wedged is not caught, and with no
+  `timeout_mins` a turn has no upper bound at all — configure it when you want
+  one. A configured `timeout_mins` remains a hard per-turn cap, and a `/stop`
+  settle window is pinned so in-flight frames cannot extend it. Tests:
+  `TestAgyACP_IdleWindowRefreshesOnTraffic`, `TestAgyACP_ConfiguredTimeoutIsHard`.
 - **Residual risk**: the permission-hook installation inside a launchd-run
   bridge is still unverified (the hook entry point itself answers correctly). The
   ACP handshake, keyring auth, model/effort application, and steering were
