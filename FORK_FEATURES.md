@@ -970,6 +970,13 @@ imports that work instead of reimplementing it.
   `sessionId` + `modelId`, plus empty/closed rejection), `TestAgent_StartSessionWithRuntime`,
   `TestAgent_ValidateSessionRuntime` (configured catalogue, probed catalogue,
   base-slug acceptance, `max` refusal).
+- **`/agent agy` (2026-12-01)**: the Antigravity lane can be selected with the
+  CLI's own name. `normalizeAgentName` maps `agy` to `antigravity`, the same way
+  `claude` maps to `claudecode`, so `/agent agy [path] [model] [effort]` behaves
+  exactly like `/agent antigravity …`, and the session stores (and `/agent`
+  status reports) the canonical type. The usage and invalid-agent strings list
+  `antigravity` with `(agy)` in all five languages, so the shorthand is
+  discoverable rather than folklore. Test: `TestCmdAgent_AcceptsAgyAlias`.
 - **`/usage` from the CLI quota report (2026-12-01)**: `agent/antigravity`
   implements `core.UsageReporter` by running
   `agy -p /usage --output-format json` and mapping its
