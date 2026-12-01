@@ -911,10 +911,45 @@ imports that work instead of reimplementing it.
     answer is used but deliberately not cached, so a CLI that starts working is
     still picked up. `--effort` is accepted per model, so an effort level a
     specific model does not offer is rejected by the CLI for that turn.
-- **Residual risk**: no live `agy` run has been executed from this fork yet
-  (`agy` is not installed on the deploy host as of 2026-12-01), so the ACP
-  handshake against a real binary, keyring auth from a launchd context, and the
-  permission-hook installation are unverified. `agy` self-updates, so the
+- **Turn completion, steering, and long turns (2026-12-01, live)**: steering
+  works, but the imported adapter bounded a *working* turn twice. On the wire
+  (agy 1.5.20) an injected prompt makes agy answer the **superseded** prompt
+  immediately with `stopReason: end_turn`, keep working, and answer the injected
+  prompt when the turn really finishes:
+
+  ```text
+  16.2s << REPLY id=3 {"stopReason":"end_turn"}   # superseded ack
+  16.2s >> session/prompt id=4 (steer)
+  35.6s << REPLY id=4 {"stopReason":"end_turn", "usage": …}   # the real answer
+  ```
+
+  The adapter treated "a reply arrived while another prompt is pending" as the
+  start of a 45 s settlement window and *fenced the process* when it expired, so
+  any model that thought for a while lost the conversation. Raising that window
+  would only move the cliff: a legitimate turn may run for minutes or hours.
+  The policy is now completion-driven — a reply that leaves prompts pending is an
+  acknowledgement, the turn ends when the **last** pending prompt answers, and
+  the only wall-clock bound is the per-turn `timeout_mins` (default 15 min, raise
+  it for hour-long work). That deadline is measured from turn start and steers do
+  not extend it, so a steered turn still has to fit inside it. A short 45 s settle window survives in exactly one
+  place: after an operator `session/cancel`. It does not delay `/stop` (the
+  engine settles that itself); it bounds the phantom pending prompt, which would
+  otherwise swallow the *next* message as a mid-turn injection into an aborted
+  turn. A message sent between the cancel and its reply inherits the rest of that
+  window. Tests: `TestAgyACP_SupersededReplyKeepsTheTurnOpen` (no `EventResult`
+  before the answering prompt replies), `TestAgyACPCancelSettleWindow`,
+  `TestAgyACPStalledSupplementHasBoundedResult` (now asserts the turn keeps its
+  per-turn deadline). Live proof with the cheap `gemini-4-hydrogen-low` and
+  `timeout_mins = 10`: a 150 s tool turn steered at 11 s completed at 167 s with
+  the steered answer; a plain 165 s turn completed; a cancel 8 s in settled
+  immediately and the next turn on the same conversation answered normally.
+  `CC_AGY_LIVE_MODEL` / `CC_AGY_LIVE_EFFORT` now override the live smoke's model
+  (default `gemini-4-neon-low`), which unblocks consumer plans — the hardcoded
+  `gemini-3.8-flash-low` is Enterprise-only.
+- **Residual risk**: the permission-hook installation inside a launchd-run
+  bridge is still unverified (the hook entry point itself answers correctly). The
+  ACP handshake, keyring auth, model/effort application, and steering were
+  verified live on 2026-12-01 against `agy` 1.5.20 with a paid Ultra account. `agy` self-updates, so the
   version probe and the ACP method names must be re-checked after upgrades.
   Antigravity caps Gemini 4 Neon at 512K context (not the 1M of the API), and
   `--effort max` is refused by the CLI on every model.
