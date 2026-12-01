@@ -1561,6 +1561,20 @@ app_secret = "your-feishu-app-secret"
 # cmd = "gemini" # CLI binary name (default: "gemini") / CLI 二进制名称（默认 "gemini"）
 # timeout_mins = 30  # 每次对话超时时间（分钟），0 表示不限制
 #
+# Transport / 传输方式:
+# - backend = "headless" (default) runs one `gemini -p --output-format
+#   stream-json` process per turn. timeout_mins applies here.
+# - backend = "acp" runs one `gemini --acp` process per conversation, which is
+#   what enables live /model, /mode, /stop and tool permission prompts. In this
+#   mode `model` is pushed to the session at startup, provider API keys are NOT
+#   injected (use `env` below or the CLI's own login), and timeout_mins is not
+#   applied.
+# - 默认 headless（每回合一个进程；timeout_mins 生效）；`backend = "acp"` 每会话
+#   一个 `gemini --acp` 进程，才有实时 /model、/mode、/stop 与权限确认。acp 模式
+#   下 `model` 在启动时推送到会话，provider 的 API Key 不会被注入（请用下面的
+#   `env` 或 CLI 自身登录），且 timeout_mins 不生效。
+# backend = "acp"
+#
 # Mode options / 模式说明:
 # - "default":   Prompt for approval on each tool use / 每次工具调用都需要确认
 # - "auto_edit": Auto-approve edit tools, ask for others / 编辑工具自动通过，其他仍需确认

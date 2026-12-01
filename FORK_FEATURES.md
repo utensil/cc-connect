@@ -784,6 +784,37 @@ agent worked was queued until the turn ended and `/stop` killed the process.
   is not cached), `TestGetSessionHistory` (flexible `content` field, a
   `kind = "subagent"` record carrying the same session id, `limit` tail
   semantics, unknown session), `TestWorkspaceAgentOptions`.
+- `backend = "acp"` (2026-11-30) reuses `agent/acp` for the same CLI: one
+  `gemini --acp` process per conversation instead of one process per turn, so
+  `/model` and `/mode` reach a live session and `/stop` keeps the conversation.
+  The wrapper (`acpAgent`) embeds the headless agent, so commands, skills, memory
+  files, providers, session listing and workspace options keep working, and it
+  overrides only the transport: `StartSession`, `StartSessionWithModel`,
+  `SetWorkDir`, `SetSessionEnv`, the model switcher, the mode switcher, and
+  `WorkspaceAgentOptions` (which re-stamps `backend = "acp"` so a per-workspace
+  agent does not silently become headless). Headless stays the default: ACP needs
+  a CLI that understands `--acp`, and `/agent gemini` already shipped headless.
+- Mode ids are mapped explicitly, not assumed identical: the config/headless
+  spelling is `auto_edit` while Gemini CLI publishes `autoEdit` over ACP
+  (`ApprovalMode` in its policy types). `SetMode` accepts either spelling, stores
+  the config one, and forwards the ACP one; `GetMode` maps back so `/mode` reads
+  the same vocabulary on both transports.
+- The configured `model` is pushed into the ACP transport at construction
+  (`acp.New` has no model option), otherwise `model = "..."` would be ignored
+  while `/model` still displayed it. Before the first handshake `/model` and the
+  mode picker fall back to the CLI-reported catalog and Gemini's four approval
+  modes instead of an empty list.
+- Not supported on the acp backend, by design of the surfaces involved: provider
+  API-key injection (`/provider` is wired after construction, so use project
+  `env` or the CLI's own login) and `timeout_mins` (`agent/acp` has no turn
+  timeout; `/stop` is the way to end a turn).
+- Tests: `TestNew_RejectsUnknownBackend` (validated before the binary lookup),
+  `TestNew_ACPBackendWrapsGeminiAgent` (transport options carry `--acp` and the
+  `autoEdit` id; the configured model reaches the transport),
+  `TestACPBackend_HeadlessUnchangedByDefault`,
+  `TestACPWrapper_ForwardsToTheTransport` (model, mode in both spellings,
+  workdir, session env, and the pre-handshake fallbacks),
+  `TestACPWrapper_PrefersTransportCatalogOnceAdvertised`.
 - Residual risk: a wrapper script that prints non-JSON on `models -o json` falls
   back to the API/static list, and a wrapper that hangs is bounded by the
   caller's context — `/model` and the model card pass 10 s, the two
