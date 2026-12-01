@@ -13,13 +13,26 @@ import (
 )
 
 // Opt-in because this uses a signed-in, real agy and consumes inference.
+//
+// CC_AGY_LIVE_MODEL overrides the model (default gemini-4-neon-low, which paid
+// Pro/Ultra plans serve); CC_AGY_LIVE_EFFORT overrides the effort level. The
+// original hardcoded gemini-3.8-flash-low is Enterprise-only, so a consumer
+// account could not run this smoke at all.
 func TestAgyACPLiveMidTurn(t *testing.T) {
 	binary := os.Getenv("CC_AGY_LIVE_BINARY")
 	if binary == "" {
 		t.Skip("set CC_AGY_LIVE_BINARY to run the real vendor integration")
 	}
 	dir := t.TempDir()
-	a := &Agent{cmd: binary, workDir: dir, model: "gemini-3.8-flash-low", effort: "low", mode: "yolo", activeIdx: -1,
+	model := os.Getenv("CC_AGY_LIVE_MODEL")
+	if model == "" {
+		model = "gemini-4-neon-low"
+	}
+	effort := os.Getenv("CC_AGY_LIVE_EFFORT")
+	if effort == "" {
+		effort = "low"
+	}
+	a := &Agent{cmd: binary, workDir: dir, model: model, effort: effort, mode: "yolo", activeIdx: -1,
 		configEnv: []string{"AGY_CLI_DISABLE_AUTO_UPDATE=true"}, timeout: 2 * time.Minute}
 	s, err := a.StartSession(context.Background(), "")
 	if err != nil {

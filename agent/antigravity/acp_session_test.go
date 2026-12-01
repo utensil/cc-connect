@@ -396,9 +396,12 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 		acp.stateMu.Lock()
 		settled := acp.usage.InputTokens == 100
 		if settled {
-			if remaining := time.Until(acp.turnDeadline); remaining <= 0 || remaining > agyACPSettlementTimeout {
+			// A superseded reply must leave the turn on its original per-turn
+			// deadline (default 15m here), not a short settlement window: a real
+			// turn may legitimately run for minutes or hours.
+			if remaining := time.Until(acp.turnDeadline); remaining < 10*time.Minute {
 				acp.stateMu.Unlock()
-				t.Fatalf("settled predecessor left unbounded turn: %v", remaining)
+				t.Fatalf("superseded reply shrank the turn deadline to %v", remaining)
 			}
 			acp.armACPTurnTimeout(time.Millisecond)
 		}
@@ -546,6 +549,11 @@ func TestAgyACPHelperProcess(t *testing.T) {
 				current = request.ID
 				if !reverse {
 					end(first, 100, 200, 10)
+				}
+				if text == "slow-second" {
+					// Wide enough that the test can observe "no result yet" before the
+					// prompt that carries the answer replies.
+					time.Sleep(700 * time.Millisecond)
 				}
 				if many && text != "last" {
 					first = current
@@ -1078,5 +1086,83 @@ checkPayload:
 	}
 	if sent[0] != "Checking lines now" || !strings.Contains(sent[1], "All done: 3 lines") || strings.Contains(sent[1], "Checking lines now") {
 		t.Fatalf("sent messages = %+v", sent)
+	}
+}
+
+// Cancelling is the one place a short settle window belongs: the turn is already
+// aborted, so waiting forever for the reply would hang /stop.
+func TestAgyACPCancelSettleWindow(t *testing.T) {
+	s := startAgyACPFixture(t)
+	acp := s.(*agyACPSession)
+	// armACPTurnTimeout only ever tightens, so a long configured timeout is the way to
+	// give the turn a deadline that the cancel window must beat.
+	acp.stateMu.Lock()
+	acp.timeout = 2 * time.Hour
+	acp.stateMu.Unlock()
+	if err := s.Send("first", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	acp.stateMu.Lock()
+	before := time.Until(acp.turnDeadline)
+	acp.stateMu.Unlock()
+	if before < time.Hour {
+		t.Fatalf("turn deadline = %v, want the configured 2h timeout", before)
+	}
+	// Cancelling the only place a short window belongs: the turn is already aborted.
+	if c, ok := s.(core.AgentSessionCanceller); ok {
+		_ = c.CancelTurn()
+	} else {
+		t.Fatal("session must implement core.AgentSessionCanceller")
+	}
+	acp.stateMu.Lock()
+	remaining := time.Until(acp.turnDeadline)
+	acp.stateMu.Unlock()
+	if remaining <= 0 || remaining > agyACPStallSettleTimeout+time.Second {
+		t.Fatalf("cancel deadline = %v, want it pulled in to <= %v", remaining, agyACPStallSettleTimeout)
+	}
+}
+
+// A superseded reply is an acknowledgement: the turn must stay open, on its
+// original per-turn deadline, until the prompt carrying the answer replies. The
+// assertion is on state rather than elapsed time, so a settle-and-fence
+// implementation fails here.
+func TestAgyACP_SupersededReplyKeepsTheTurnOpen(t *testing.T) {
+	s := startAgyACPFixture(t)
+	acp := s.(*agyACPSession)
+	if err := s.Send("first", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	steerErr := make(chan error, 1)
+	go func() { steerErr <- s.(core.SessionSteerer).Steer("slow-second") }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		acp.stateMu.Lock()
+		settled := acp.usage.InputTokens == 100
+		pending := len(acp.prompts)
+		remaining := time.Until(acp.turnDeadline)
+		acp.stateMu.Unlock()
+		if settled && pending == 1 {
+			// The superseded ack landed; the steered prompt is still outstanding.
+			if remaining <= agyACPStallSettleTimeout {
+				t.Fatalf("superseded reply shrank the turn deadline to %v (settlement window is back)", remaining)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("predecessor never settled (pending=%d)", pending)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := <-steerErr; err != nil {
+		t.Fatalf("steer: %v", err)
+	}
+	if got := nextAgyACPEvent(t, s, core.EventText); got.Content != "SECOND8767" {
+		t.Fatalf("steered answer = %q, want SECOND8767", got.Content)
+	}
+	if got := nextAgyACPEvent(t, s, core.EventResult); !got.Done {
+		t.Fatalf("missing terminal result: %+v", got)
 	}
 }

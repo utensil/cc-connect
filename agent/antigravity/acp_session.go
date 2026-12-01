@@ -65,7 +65,16 @@ func (e *agyACPRPCError) Error() string {
 
 const (
 	agyACPDefaultTurnTimeout = 15 * time.Minute
-	agyACPSettlementTimeout  = 45 * time.Second
+	// agyACPStallSettleTimeout bounds how long an ABORTED turn may keep its prompt
+	// unanswered after session/cancel. It is deliberately not used for a working
+	// turn: agy answers a superseded prompt only after the injected turn finishes,
+	// and a real turn may legitimately run for minutes or hours.
+	//
+	// What it protects is the next message: while the cancelled prompt is pending,
+	// a new prompt is injected into the dead turn instead of starting a turn, so it
+	// would sit until the per-turn timeout. A message sent between session/cancel
+	// and its reply inherits whatever is left of this window.
+	agyACPStallSettleTimeout = 45 * time.Second
 )
 
 type agyACPPermission struct {
@@ -564,12 +573,14 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 	} else {
 		s.usageIncomplete = true
 	}
-	// A superseded prompt answers end_turn immediately. Its reply must not
-	// finish the engine turn, cancel its permissions, or drain queued input.
+	// A superseded prompt answers end_turn immediately, so a reply that leaves
+	// other prompts pending is an acknowledgement, not the end of the turn: the
+	// turn completes when the LAST pending prompt answers. The only wall-clock
+	// bound is the per-turn timeout armed when the turn started (config
+	// `timeout_mins`, default 15m and raisable for hour-long turns); imposing a
+	// second, shorter window here fenced healthy long turns.
 	if len(s.prompts) == 0 {
 		s.finishACPTurn()
-	} else {
-		s.armACPTurnTimeout(agyACPSettlementTimeout)
 	}
 }
 
@@ -976,7 +987,7 @@ func (s *agyACPSession) RespondPermission(id string, result core.PermissionResul
 func (s *agyACPSession) CancelTurn() error {
 	s.stateMu.Lock()
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
-		s.armACPTurnTimeout(agyACPSettlementTimeout)
+		s.armACPTurnTimeout(agyACPStallSettleTimeout)
 	}
 	s.stateMu.Unlock()
 	return s.writeACP(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": s.CurrentSessionID()}})
