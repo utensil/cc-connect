@@ -207,7 +207,30 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 var (
 	_ core.SessionSteerer              = (*agyACPSession)(nil)
 	_ core.LiveReasoningEffortSwitcher = (*agyACPSession)(nil)
+	_ core.LiveModelSwitcher           = (*agyACPSession)(nil)
 )
+
+// SetLiveModel switches the running conversation's model in place. agy applies a
+// model change after the current turn, which is what the engine's live path
+// expects, so the process is not restarted (and the conversation not re-handshaked).
+func (s *agyACPSession) SetLiveModel(model string) bool {
+	model = strings.TrimSpace(model)
+	s.stateMu.Lock()
+	sid := s.CurrentSessionID()
+	ready := s.ready && s.alive.Load()
+	s.stateMu.Unlock()
+	if !ready || sid == "" || model == "" {
+		return false
+	}
+	if _, err := s.callACP("session/set_model", map[string]any{"sessionId": sid, "modelId": model}); err != nil {
+		slog.Warn("antigravity ACP: live model switch rejected", "model", model, "error", err)
+		return false
+	}
+	s.stateMu.Lock()
+	s.model = model
+	s.stateMu.Unlock()
+	return true
+}
 
 // SetLiveReasoningEffort applies a new thought level to the live conversation.
 // The fork keeps the session when only the effort changes

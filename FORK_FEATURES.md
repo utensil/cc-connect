@@ -946,6 +946,30 @@ imports that work instead of reimplementing it.
   `CC_AGY_LIVE_MODEL` / `CC_AGY_LIVE_EFFORT` now override the live smoke's model
   (default `gemini-4-neon-low`), which unblocks consumer plans — the hardcoded
   `gemini-3.8-flash-low` is Enterprise-only.
+- **Live model switching and one-command runtime (2026-12-01)**: `/model` now
+  applies to the running agy conversation instead of restarting it and
+  re-handshaking `session/resume`. `agyACPSession` implements
+  `core.LiveModelSwitcher` (`session/set_model`; agy applies a model change after
+  the current turn, which is what the engine's live path expects).
+  `/mode` deliberately stays **restart-based**: the adapter's modes are spawn
+  flags (`yolo` → `--dangerously-skip-permissions`, `plan` → `--sandbox`) and a
+  live `session/set_mode` cannot change them, so claiming a live switch would
+  silently downgrade yolo to agy's `auto`. A rejection makes the engine restart
+  the session with the right flags, and `session/resume` keeps the conversation.
+  `Agent` also implements `core.SessionRuntimeStarter`, so
+  `/agent antigravity <model> <reasoning>` works in one command instead of being
+  accepted and then failing the next turn with "does not support per-session
+  reasoning". `ValidateSessionRuntime` rejects `max` (agy refuses it on every
+  model) with the canonical level to use instead, and validates a model only
+  against sources that can actually run — a configured provider catalogue, else
+  the CLI's own report — never the static display catalogue and never the Gemini
+  API fallback. A base slug (`gemini-4-neon`) is accepted when the CLI advertises
+  the effort-suffixed variants, and when no catalogue is available the slug is
+  accepted so the CLI produces the authoritative error.
+  Tests: `TestAgyACP_LiveModelSwitch` (asserts the `session/set_model` frame with
+  `sessionId` + `modelId`, plus empty/closed rejection), `TestAgent_StartSessionWithRuntime`,
+  `TestAgent_ValidateSessionRuntime` (configured catalogue, probed catalogue,
+  base-slug acceptance, `max` refusal).
 - **Residual risk**: the permission-hook installation inside a launchd-run
   bridge is still unverified (the hook entry point itself answers correctly). The
   ACP handshake, keyring auth, model/effort application, and steering were

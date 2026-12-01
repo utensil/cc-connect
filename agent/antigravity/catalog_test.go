@@ -153,6 +153,7 @@ func TestReasoningEffortSwitcher(t *testing.T) {
 
 var (
 	_ core.SessionModelStarter     = (*Agent)(nil)
+	_ core.SessionRuntimeStarter   = (*Agent)(nil)
 	_ core.ReasoningEffortSwitcher = (*Agent)(nil)
 )
 

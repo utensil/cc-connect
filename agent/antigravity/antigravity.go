@@ -360,7 +360,62 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, "")
+	return a.startSession(ctx, sessionID, "", "")
+}
+
+// StartSessionWithRuntime resumes one conversation with BOTH a model and an
+// effort override. The engine needs this to accept `/agent antigravity <model>
+// <reasoning>` in one command; without it that command is accepted and then the
+// next turn fails with "does not support per-session reasoning".
+func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID, model, reasoningEffort string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, model, normalizeEffort(reasoningEffort))
+}
+
+// ValidateSessionRuntime rejects an effort level agy never accepts, and a model
+// the signed-in account does not advertise. An empty catalogue (CLI probe
+// failed, or not signed in yet) accepts any model so a newer agy is not refused
+// by a stale list.
+func (a *Agent) ValidateSessionRuntime(model, reasoningEffort string) error {
+	effort := strings.TrimSpace(strings.ToLower(reasoningEffort))
+	if effort != "" {
+		normalized := normalizeEffort(effort)
+		if normalized == "" {
+			return fmt.Errorf("unknown reasoning effort %q (agy accepts %s)",
+				reasoningEffort, strings.Join(a.AvailableReasoningEfforts(), ", "))
+		}
+		if normalized != effort {
+			// Config accepts aliases (extra -> xhigh, minimal -> low) but a runtime
+			// selection must name a level agy publishes, so a caller that meant one of
+			// the aliases gets told the canonical value instead of a silent remap.
+			return fmt.Errorf("reasoning effort %q is not an agy level; use %q (agy accepts %s)",
+				reasoningEffort, normalized, strings.Join(a.AvailableReasoningEfforts(), ", "))
+		}
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	// Validate against what can actually run: a configured provider's models, then
+	// the CLI's own report. Never the static display catalogue (it may be stale),
+	// and never the Gemini API fallback (it lists ids agy does not accept). With no
+	// opinion available, accept the slug and let the CLI produce the real error.
+	models := a.configuredModels()
+	if len(models) == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		models = a.discoverModelsFromCLI(ctx)
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(models))
+	for _, m := range models {
+		names = append(names, m.Name)
+	}
+	if modelInCatalog(models, model) {
+		return nil
+	}
+	return fmt.Errorf("unknown model %q (agy models reports: %s)", model, strings.Join(names, ", "))
 }
 
 // StartSessionWithModel resumes one conversation with a model override. The
@@ -368,10 +423,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 // choice when the agent implements this interface; with ModelSwitcher alone the
 // override would be stored and silently dropped at spawn.
 func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "")
 }
 
-func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, effortOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
 	effort := a.effort
@@ -388,6 +443,9 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 		providerModel = a.providers[a.activeIdx].Model
 	}
 	model = effectiveSessionModel(model, providerModel, modelOverride)
+	if effortOverride != "" {
+		effort = effortOverride
+	}
 	a.mu.Unlock()
 
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
@@ -498,6 +556,25 @@ func normalizeEffort(raw any) string {
 		slog.Warn("antigravity: unknown reasoning_effort, ignoring", "value", value)
 		return ""
 	}
+}
+
+// modelInCatalog reports whether the requested slug is one the CLI advertises.
+// `agy models` lists effort-suffixed slugs (gemini-4-neon-high) while the CLI
+// also accepts the base slug paired with --effort, so a base match counts.
+func modelInCatalog(models []core.ModelOption, model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	for _, m := range models {
+		name := strings.ToLower(strings.TrimSpace(m.Name))
+		if name == model {
+			return true
+		}
+		for _, effort := range []string{"low", "medium", "high", "xhigh"} {
+			if strings.TrimSuffix(name, "-"+effort) == model {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ── ReasoningEffortSwitcher ─────────────────────────────────────

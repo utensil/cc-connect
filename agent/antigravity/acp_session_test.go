@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -492,7 +493,8 @@ func TestAgyACPHelperProcess(t *testing.T) {
 				} `json:"prompt"`
 			} `json:"params"`
 		}
-		if json.Unmarshal(scanner.Bytes(), &request) != nil {
+		rawLine := append([]byte(nil), scanner.Bytes()...)
+		if json.Unmarshal(rawLine, &request) != nil {
 			os.Exit(3)
 		}
 		switch request.Method {
@@ -501,6 +503,12 @@ func TestAgyACPHelperProcess(t *testing.T) {
 		case "session/new", "session/resume":
 			respond(request.ID, map[string]any{"sessionId": "fixture-session"})
 		case "session/set_model", "session/set_config_option", "session/set_mode":
+			if path := os.Getenv("CC_AGY_ECHO_PARAMS_FILE"); path != "" {
+				if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+					_, _ = fmt.Fprintf(f, "%s\n", rawLine)
+					_ = f.Close()
+				}
+			}
 			switch os.Getenv("CC_AGY_OPTION_REPLY") {
 			case "unsupported":
 				write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32603, "message": "method not supported by this agent"}})
@@ -1164,5 +1172,117 @@ func TestAgyACP_SupersededReplyKeepsTheTurnOpen(t *testing.T) {
 	}
 	if got := nextAgyACPEvent(t, s, core.EventResult); !got.Done {
 		t.Fatalf("missing terminal result: %+v", got)
+	}
+}
+
+// liveSwitchFixture captures the JSON-RPC frames the adapter sends so a live
+// switch can be asserted on the wire, not just on its return value.
+func liveSwitchFixture(t *testing.T) (*agyACPSession, func() string) {
+	t.Helper()
+	paramsFile := filepath.Join(t.TempDir(), "params.log")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	s, err := newAgyACPSession(ctx, os.Args[0], []string{"-test.run=^TestAgyACPHelperProcess$", "--"}, t.TempDir(),
+		"gemini-4-neon", "high", "default", "",
+		[]string{"CC_AGY_ACP_FIXTURE=1", "CC_AGY_ECHO_PARAMS_FILE=" + paramsFile}, 0, 0)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	read := func() string {
+		data, err := os.ReadFile(paramsFile)
+		if err != nil {
+			return ""
+		}
+		return string(data)
+	}
+	return s, read
+}
+
+func TestAgyACP_LiveModelSwitch(t *testing.T) {
+	s, frames := liveSwitchFixture(t)
+	if !s.SetLiveModel("gemini-4-carbon-high") {
+		t.Fatal("SetLiveModel on a live session = false, want true")
+	}
+	if got := s.model; got != "gemini-4-carbon-high" {
+		t.Fatalf("session model = %q, want the switched model", got)
+	}
+	if got := frames(); !strings.Contains(got, `"method":"session/set_model"`) ||
+		!strings.Contains(got, `"modelId":"gemini-4-carbon-high"`) ||
+		!strings.Contains(got, `"sessionId":"fixture-session"`) {
+		t.Fatalf("wire frames = %q, want session/set_model with modelId + sessionId", got)
+	}
+	if s.SetLiveModel("  ") {
+		t.Fatal("an empty model must be rejected")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s.SetLiveModel("gemini-4-neon") {
+		t.Fatal("a closed session must reject a model switch")
+	}
+}
+
+func TestAgent_StartSessionWithRuntime(t *testing.T) {
+	a := &Agent{cmd: os.Args[0], cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
+		workDir: t.TempDir(), model: "configured-model", effort: "low", mode: "default", activeIdx: -1,
+		configEnv: []string{"CC_AGY_ACP_FIXTURE=1"}, timeout: 0}
+	s, err := a.StartSessionWithRuntime(context.Background(), "", "gemini-4-hydrogen-low", "xhigh")
+	if err != nil {
+		t.Fatalf("StartSessionWithRuntime: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	acp, ok := s.(*agyACPSession)
+	if !ok {
+		t.Fatalf("session = %T, want *agyACPSession", s)
+	}
+	if acp.model != "gemini-4-hydrogen-low" || acp.effort != "xhigh" {
+		t.Fatalf("session model/effort = %q/%q, want the per-session overrides", acp.model, acp.effort)
+	}
+}
+
+func TestAgent_ValidateSessionRuntime(t *testing.T) {
+	a := &Agent{}
+	if err := a.ValidateSessionRuntime("", ""); err != nil {
+		t.Fatalf("empty runtime must be valid: %v", err)
+	}
+	if err := a.ValidateSessionRuntime("", "xhigh"); err != nil {
+		t.Fatalf("xhigh must be valid: %v", err)
+	}
+	err := a.ValidateSessionRuntime("", "max")
+	if err == nil || !strings.Contains(err.Error(), "xhigh") {
+		t.Fatalf("max must be refused with a hint, got %v", err)
+	}
+	if err := a.ValidateSessionRuntime("", "nonsense"); err == nil {
+		t.Fatal("an unknown effort must be refused")
+	}
+	// No configured providers and no probed catalogue: accept the slug and let the
+	// CLI produce the authoritative error.
+	if err := a.ValidateSessionRuntime("anything-goes", ""); err != nil {
+		t.Fatalf("no catalogue must accept the model: %v", err)
+	}
+
+	// A configured provider catalogue is authoritative when present.
+	a.providers = []core.ProviderConfig{{Name: "p", Models: []core.ModelOption{{Name: "provider-model"}}}}
+	a.activeIdx = 0
+	if err := a.ValidateSessionRuntime("provider-model", ""); err != nil {
+		t.Fatalf("configured model must be accepted: %v", err)
+	}
+	if err := a.ValidateSessionRuntime("gemini-9", ""); err == nil {
+		t.Fatal("unknown model must be refused against a configured catalogue")
+	}
+	a.providers, a.activeIdx = nil, -1
+
+	// The CLI probe is the other source, and `agy models` prints effort-suffixed
+	// slugs while a base slug paired with --effort is equally valid.
+	fakeAgy(t, "1.5.20", `[{"slug":"gemini-4-neon-high"},{"slug":"gemini-4-hydrogen-low"}]`, "ignored")
+	probe := &Agent{cmd: "agy", workDir: t.TempDir(), activeIdx: -1}
+	for _, base := range []string{"gemini-4-neon", "gemini-4-hydrogen", "gemini-4-neon-high"} {
+		if err := probe.ValidateSessionRuntime(base, ""); err != nil {
+			t.Fatalf("ValidateSessionRuntime(%q) = %v, want accepted", base, err)
+		}
+	}
+	if err := probe.ValidateSessionRuntime("gemini-9", ""); err == nil {
+		t.Fatal("unknown model must be refused against the probed catalogue")
 	}
 }
