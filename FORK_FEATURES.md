@@ -970,6 +970,30 @@ imports that work instead of reimplementing it.
   `sessionId` + `modelId`, plus empty/closed rejection), `TestAgent_StartSessionWithRuntime`,
   `TestAgent_ValidateSessionRuntime` (configured catalogue, probed catalogue,
   base-slug acceptance, `max` refusal).
+- **`/usage` from the CLI quota report (2026-12-01)**: `agent/antigravity`
+  implements `core.UsageReporter` by running
+  `agy -p /usage --output-format json` and mapping its
+  `command.data.groups[].buckets[]` into the neutral report. Buckets are grouped
+  the way the engine renders them — one bucket per CLI group ("Gemini Models",
+  "Claude and GPT models") with one window per CLI bucket — so both the 5h and
+  the weekly window survive; a bucket-per-window shape made the formatter show
+  only the first one, which hid the window an Ultra plan is actually metered on.
+  `remaining_fraction` becomes used percent (an absent fraction reads as unknown,
+  not exhausted), window lengths come from the labels agy emits (`5h`, `weekly`,
+  otherwise a `<n>s` suffix), reset times come from RFC3339 (an epoch reset means
+  "not scheduled"), and a disabled bucket clears `Allowed`. The 1.5.20 payload
+  carries no plan tier, so `Plan` is normally empty; it is still mapped when a
+  build includes `command.data.plan`. Under `GEMINI_API_KEY` agy exits 2 with an
+  explanation on stderr — the first line is surfaced verbatim.
+  The reply footer probes usage with a **1.5 s** budget, which no real probe can
+  meet, so a caller whose deadline is under 4 s gets the cached report (60 s TTL)
+  or an immediate error instead of a doomed `agy` process; `/usage` keeps its own
+  10 s budget. Tests: `TestParseAgyUsage` (grouping, both windows, disabled
+  bucket, epoch reset), `TestParseAgyUsageAbsentFraction`,
+  `TestParseAgyUsageErrors`, `TestUsedPercentClamps`, `TestWindowSeconds`,
+  `TestGetUsageRunsTheProbeAndParses` (pins the argv),
+  `TestGetUsageSurfacesCliFailure` (first stderr line only),
+  `TestGetUsageDoesNotSpawnForShortDeadlines` (footer path).
 - **Residual risk**: the permission-hook installation inside a launchd-run
   bridge is still unverified (the hook entry point itself answers correctly). The
   ACP handshake, keyring auth, model/effort application, and steering were
