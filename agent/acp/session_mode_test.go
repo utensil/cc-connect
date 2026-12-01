@@ -280,10 +280,18 @@ type fakeCallbacks struct {
 	mu         sync.Mutex
 	modes      []acpModesBlock
 	listCalls  []bool
+	models     [][]core.ModelOption
+	modelCur   []string
 }
 
 func (f *fakeCallbacks) reportModes(b acpModesBlock)       { f.mu.Lock(); f.modes = append(f.modes, b); f.mu.Unlock() }
 func (f *fakeCallbacks) reportListSupported(supported bool) { f.mu.Lock(); f.listCalls = append(f.listCalls, supported); f.mu.Unlock() }
+func (f *fakeCallbacks) reportModels(current string, models []core.ModelOption) {
+	f.mu.Lock()
+	f.models = append(f.models, models)
+	f.modelCur = append(f.modelCur, current)
+	f.mu.Unlock()
+}
 func (f *fakeCallbacks) lastModes() (acpModesBlock, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

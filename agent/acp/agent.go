@@ -45,9 +45,19 @@ type Agent struct {
 	// handshake so that future PermissionModes() calls can reflect the
 	// actual modes this specific ACP agent offers (rather than a
 	// hard-coded fallback that may not match).
-	modesMu       sync.RWMutex
-	modesCache    []core.PermissionModeInfo
-	modesCurrent  string
+	modesMu      sync.RWMutex
+	modesCache   []core.PermissionModeInfo
+	modesCurrent string
+
+	// modelsCache holds the model catalog the backend advertised on
+	// session/new or session/load — either as standard `configOptions` or as
+	// the `models` block Gemini CLI sends. currentModel is what the backend
+	// last reported; modelOverride is what the user chose via `/model`, which
+	// must survive the session churn a switch causes.
+	modelsMu      sync.RWMutex
+	modelsCache   []core.ModelOption
+	currentModel  string
+	modelOverride string
 
 	mu sync.RWMutex
 }
@@ -59,6 +69,7 @@ type Agent struct {
 type sessionCallbacks interface {
 	reportModes(block acpModesBlock)
 	reportListSupported(supported bool)
+	reportModels(current string, models []core.ModelOption)
 }
 
 // Ensure *Agent satisfies sessionCallbacks at compile time.
@@ -95,15 +106,15 @@ func New(opts map[string]any) (core.Agent, error) {
 	mode = strings.TrimSpace(mode)
 
 	return &Agent{
-		workDir:     workDir,
+		workDir:      workDir,
 		cmd:          cmdStr,
 		cliExtraArgs: cliExtraArgs,
-		args:        args,
-		staticEnv:   staticEnv,
-		extraEnv:    extra,
-		authMethod:  authMethod,
-		displayName: displayName,
-		mode:        mode,
+		args:         args,
+		staticEnv:    staticEnv,
+		extraEnv:     extra,
+		authMethod:   authMethod,
+		displayName:  displayName,
+		mode:         mode,
 	}, nil
 }
 
@@ -233,6 +244,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extra = append(extra, a.sessionEnv...)
 	a.mu.RUnlock()
 
+	a.modelsMu.RLock()
+	pendingModel := a.modelOverride
+	a.modelsMu.RUnlock()
+
 	return newACPSession(ctx, acpSessionConfig{
 		command:         command,
 		args:            allArgs,
@@ -241,6 +256,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		resumeSessionID: sessionID,
 		authMethod:      authMethod,
 		initialMode:     pendingMode,
+		initialModel:    pendingModel,
 		callbacks:       a,
 	})
 }
@@ -370,3 +386,66 @@ func (a *Agent) reportListSupported(supported bool) {
 		a.listUnsupported.Store(false)
 	}
 }
+
+func (a *Agent) reportModels(current string, models []core.ModelOption) {
+	a.modelsMu.Lock()
+	if len(models) > 0 {
+		a.modelsCache = models
+	}
+	// A value restored by session/load must not clobber an explicit /model
+	// choice: the engine closes the session on switch, and the next handshake
+	// would otherwise report the model persisted at creation time.
+	if current != "" && a.modelOverride == "" {
+		a.currentModel = current
+	}
+	a.modelsMu.Unlock()
+}
+
+// -- ModelSwitcher --
+//
+// The catalog and the current model belong to a backend session, so the
+// session reports both back here. AvailableModels returns nil before the first
+// handshake: an ACP agent cannot advertise a catalog without a session, and
+// callers then fall back to their own defaults.
+
+func (a *Agent) GetModel() string {
+	a.modelsMu.RLock()
+	defer a.modelsMu.RUnlock()
+	return a.currentModel
+}
+
+func (a *Agent) SetModel(model string) {
+	model = strings.TrimSpace(model)
+	a.modelsMu.Lock()
+	a.currentModel = model
+	a.modelOverride = model
+	a.modelsMu.Unlock()
+}
+
+// StartSessionWithModel resumes one conversation with a model override. The
+// engine only applies a session-scoped `/model` or `/agent <type> <model>`
+// choice through this interface; a ModelSwitcher alone is not enough for the
+// command to be accepted, and the override would be dropped at spawn.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	a.modelsMu.Lock()
+	a.currentModel = strings.TrimSpace(model)
+	a.modelOverride = strings.TrimSpace(model)
+	a.modelsMu.Unlock()
+	return a.StartSession(ctx, sessionID)
+}
+
+func (a *Agent) AvailableModels(_ context.Context) []core.ModelOption {
+	a.modelsMu.RLock()
+	defer a.modelsMu.RUnlock()
+	if len(a.modelsCache) == 0 {
+		return nil
+	}
+	out := make([]core.ModelOption, len(a.modelsCache))
+	copy(out, a.modelsCache)
+	return out
+}
+
+var (
+	_ core.ModelSwitcher       = (*Agent)(nil)
+	_ core.SessionModelStarter = (*Agent)(nil)
+)
