@@ -549,6 +549,12 @@ next turn starts fresh on the new agent.
     and `TestStartSessionWithModel_OutranksConfiguredAndProviderModel` in
     `agent/gemini` (the override reaches `-m` and outranks both the configured
     and the active provider model).
+  - Fork PRs: [#31](https://github.com/utensil/cc-connect/pull/31),
+    [#32](https://github.com/utensil/cc-connect/pull/32),
+    [#33](https://github.com/utensil/cc-connect/pull/33),
+    [#34](https://github.com/utensil/cc-connect/pull/34).
+  - Merge records: `9b14b896` (CLI catalog), `e3757d15` (`/agent gemini`),
+    `f1559752` (ACP model switching), `e79b287f` (gemini ACP backend).
   - Residual risk: the engine copies the *base* agent's provider set into a
     switched agent so `/provider` keeps working across the switch; a gemini
     session in a project with `[[providers]]` therefore starts on the active
