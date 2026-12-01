@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/chenhg5/cc-connect/agent/acp"
 	"github.com/chenhg5/cc-connect/core"
 )
 
@@ -78,11 +79,24 @@ func New(opts map[string]any) (core.Agent, error) {
 		timeout = time.Duration(timeoutMins) * time.Minute
 	}
 
+	// backend selects the transport. Headless stays the default: it only needs
+	// `-p --output-format stream-json`. "acp" keeps one `gemini --acp` process per
+	// conversation, which is what makes live /model, /mode, and /stop possible.
+	backend, _ := opts["backend"].(string)
+	backend = strings.ToLower(strings.TrimSpace(backend))
+	switch backend {
+	case "", "headless":
+		backend = "headless"
+	case "acp":
+	default:
+		return nil, fmt.Errorf("gemini: unknown backend %q (want \"headless\" or \"acp\")", backend)
+	}
+
 	if _, err := exec.LookPath(cmd); err != nil {
 		return nil, fmt.Errorf("gemini: %q CLI not found in PATH, install with: npm i -g @google/gemini-cli", cmd)
 	}
 
-	return &Agent{
+	a := &Agent{
 		workDir:      workDir,
 		model:        model,
 		mode:         mode,
@@ -91,7 +105,11 @@ func New(opts map[string]any) (core.Agent, error) {
 		configEnv:    core.ParseConfigEnv(opts),
 		timeout:      timeout,
 		activeIdx:    -1,
-	}, nil
+	}
+	if backend == "acp" {
+		return newACPBackend(a)
+	}
+	return a, nil
 }
 
 func normalizeMode(raw string) string {
@@ -832,3 +850,193 @@ func extractSessionSummary(sf *sessionFile) string {
 	}
 	return sf.SessionID
 }
+
+// ── ACP backend ─────────────────────────────────────────────────
+
+// acpModeIDs maps the config/headless approval-mode spelling onto the ids Gemini
+// CLI actually publishes over ACP (`ApprovalMode` in its policy types). The two
+// vocabularies agree except for auto_edit, which ACP spells autoEdit.
+func acpModeID(mode string) string {
+	if mode == "auto_edit" {
+		return "autoEdit"
+	}
+	return mode
+}
+
+// geminiModeFromACP is the inverse mapping, so `/mode` renders the same
+// vocabulary the project config uses regardless of the transport.
+func geminiModeFromACP(mode string) string {
+	if mode == "autoEdit" {
+		return "auto_edit"
+	}
+	return mode
+}
+
+// newACPBackend builds the `backend = "acp"` form of this agent.
+func newACPBackend(a *Agent) (core.Agent, error) {
+	inner, err := newACPTransport(a)
+	if err != nil {
+		return nil, err
+	}
+	return &acpAgent{Agent: a, inner: inner}, nil
+}
+
+// acpTransportOptions builds the options handed to the generic ACP adapter. It is
+// a pure function so the wrapper is testable without a live CLI.
+func acpTransportOptions(a *Agent) map[string]any {
+	opts := map[string]any{
+		"work_dir":     a.workDir,
+		"cmd":          a.cmd,
+		"args":         append(append([]string{}, a.cliExtraArgs...), "--acp"),
+		"display_name": "Gemini ACP",
+	}
+	if mode := acpModeID(a.mode); mode != "" {
+		opts["mode"] = mode
+	}
+	// Project env (`[projects.agent.options.env]`) is inherited by the ACP
+	// subprocess. Provider API keys are NOT forwarded: the engine wires providers
+	// after CreateAgent, so configure GEMINI_API_KEY through env or rely on the
+	// CLI's own login for this backend.
+	if env := envMap(a.configEnv); len(env) > 0 {
+		opts["env"] = env
+	}
+	return opts
+}
+
+// newACPTransport starts the generic ACP adapter against `gemini --acp`.
+func newACPTransport(a *Agent) (core.Agent, error) {
+	inner, err := acp.New(acpTransportOptions(a))
+	if err != nil {
+		return nil, fmt.Errorf("gemini: acp backend: %w", err)
+	}
+	// The configured model has to be pushed explicitly: acp.New has no `model`
+	// option, and without this `model = "..."` would be silently ignored while
+	// `/model` still displayed it.
+	if a.model != "" {
+		if ms, ok := inner.(core.ModelSwitcher); ok {
+			ms.SetModel(a.model)
+		}
+	}
+	return inner, nil
+}
+
+func envMap(pairs []string) map[string]string {
+	env := make(map[string]string, len(pairs))
+	for _, entry := range pairs {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			env[key] = value
+		}
+	}
+	return env
+}
+
+// acpAgent is the `backend = "acp"` form of the Gemini agent: Gemini's own
+// command/skill/memory/provider metadata, with the transcript owned by the ACP
+// transport.
+type acpAgent struct {
+	*Agent
+	inner core.Agent
+}
+
+func (a *acpAgent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.inner.StartSession(ctx, sessionID)
+}
+
+// StartSessionWithModel must go to the transport: the embedded headless agent
+// implements the same interface and would spawn a `gemini -p` process instead.
+func (a *acpAgent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	if s, ok := a.inner.(core.SessionModelStarter); ok {
+		return s.StartSessionWithModel(ctx, sessionID, model)
+	}
+	if ms, ok := a.inner.(core.ModelSwitcher); ok {
+		ms.SetModel(model)
+	}
+	return a.inner.StartSession(ctx, sessionID)
+}
+
+func (a *acpAgent) SetWorkDir(dir string) {
+	a.Agent.SetWorkDir(dir)
+	if sw, ok := a.inner.(core.WorkDirSwitcher); ok {
+		sw.SetWorkDir(dir)
+	}
+}
+
+func (a *acpAgent) SetSessionEnv(env []string) {
+	a.Agent.SetSessionEnv(env)
+	if se, ok := a.inner.(core.SessionEnvInjector); ok {
+		se.SetSessionEnv(env)
+	}
+}
+
+func (a *acpAgent) SetModel(model string) {
+	if ms, ok := a.inner.(core.ModelSwitcher); ok {
+		ms.SetModel(model)
+		return
+	}
+	a.Agent.SetModel(model)
+}
+
+func (a *acpAgent) GetModel() string {
+	if ms, ok := a.inner.(core.ModelSwitcher); ok {
+		if model := ms.GetModel(); model != "" {
+			return model
+		}
+	}
+	return a.Agent.GetModel()
+}
+
+func (a *acpAgent) AvailableModels(ctx context.Context) []core.ModelOption {
+	if ms, ok := a.inner.(core.ModelSwitcher); ok {
+		if models := ms.AvailableModels(ctx); len(models) > 0 {
+			return models
+		}
+	}
+	// Before the first ACP handshake there is no advertised catalog; fall back to
+	// what the installed CLI reports so /model is usable from the start.
+	return a.Agent.AvailableModels(ctx)
+}
+
+func (a *acpAgent) SetMode(mode string) {
+	// Accept either vocabulary from the user (/mode autoEdit from the ACP picker,
+	// /mode auto_edit from config familiarity), store the config spelling, and
+	// forward the ACP id.
+	a.Agent.SetMode(geminiModeFromACP(mode))
+	if ms, ok := a.inner.(core.ModeSwitcher); ok {
+		ms.SetMode(acpModeID(a.Agent.GetMode()))
+	}
+}
+
+func (a *acpAgent) GetMode() string {
+	if ms, ok := a.inner.(core.ModeSwitcher); ok {
+		if mode := ms.GetMode(); mode != "" {
+			return geminiModeFromACP(mode)
+		}
+	}
+	return a.Agent.GetMode()
+}
+
+func (a *acpAgent) PermissionModes() []core.PermissionModeInfo {
+	if pm, ok := a.inner.(core.ModeSwitcher); ok {
+		if modes := pm.PermissionModes(); len(modes) > 0 {
+			return modes
+		}
+	}
+	// The ACP agent learns modes from the handshake; until then show the approval
+	// modes the CLI supports.
+	return a.Agent.PermissionModes()
+}
+
+// WorkspaceAgentOptions reuses the headless snapshot plus the backend itself, so
+// a per-workspace agent does not silently fall back to the headless transport.
+func (a *acpAgent) WorkspaceAgentOptions() map[string]any {
+	opts := a.Agent.WorkspaceAgentOptions()
+	opts["backend"] = "acp"
+	return opts
+}
+
+var (
+	_ core.ModelSwitcher       = (*acpAgent)(nil)
+	_ core.ModeSwitcher        = (*acpAgent)(nil)
+	_ core.SessionModelStarter = (*acpAgent)(nil)
+	_ core.WorkDirSwitcher     = (*acpAgent)(nil)
+)
