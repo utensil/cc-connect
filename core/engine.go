@@ -874,6 +874,10 @@ func normalizeAgentName(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "claude":
 		return "claudecode"
+	case "agy":
+		// Antigravity's CLI is `agy`; typing that as the agent name is the
+		// obvious shorthand.
+		return "antigravity"
 	default:
 		return strings.ToLower(strings.TrimSpace(name))
 	}
@@ -8747,7 +8751,7 @@ func isAllowedAgentType(target string) bool {
 }
 
 // cmdAgent views or switches the current session's agent type and optional
-// work dir. Usage: /agent [codex|claude|claudecode|pi|grok|gemini|antigravity|reset]
+// work dir. Usage: /agent [codex|claude|claudecode|pi|grok|gemini|antigravity|agy|reset]
 // [absolute-path]
 func (e *Engine) cmdAgent(p Platform, msg *Message, args []string) {
 	baseAgent, sessions, interactiveKey, err := e.commandContext(p, msg)

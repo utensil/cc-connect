@@ -2359,12 +2359,13 @@ app_secret = "your-feishu-app-secret"
 # reasoning_effort = "xhigh"
 #
 # Any existing project can also switch per session, including model + effort in
-# one command: `/agent antigravity [path] [model] [low|medium|high|xhigh]`.
+# one command: `/agent antigravity [path] [model] [low|medium|high|xhigh]`
+# (`/agent agy …` is the shorthand).
 # `/model` and `/reasoning` apply to the running conversation (agy ACP). `/mode`
 # restarts the session, because the modes are spawn flags (yolo adds
 # --dangerously-skip-permissions, plan adds --sandbox) and a live switch cannot
 # change them; the conversation is resumed, not lost.
-# 已有项目也可按会话切换，并可在一条命令里同时指定模型与推理档：
+# 已有项目也可按会话切换（`/agent agy …` 为简写），并可在一条命令里同时指定模型与推理档：
 # `/agent antigravity [路径] [模型] [low|medium|high|xhigh]`。
 # `/model`、`/reasoning` 直接作用于正在运行的会话（agy ACP）；`/mode` 会重启会话，
 # 因为模式是启动参数（yolo 加 --dangerously-skip-permissions，plan 加 --sandbox），

@@ -17457,6 +17457,31 @@ func TestCmdAgent_SwitchesToAntigravity(t *testing.T) {
 
 // gemini exposes no reasoning-effort control, so the trailing reasoning arg must
 // be rejected before anything is applied - and the agent switch must not happen.
+// The Antigravity CLI is `agy`, so that is the shorthand people type.
+func TestCmdAgent_AcceptsAgyAlias(t *testing.T) {
+	RegisterAgent("antigravity", func(opts map[string]any) (Agent, error) {
+		return &stubModelModeAgent{model: "gemini-4-neon"}, nil
+	})
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDefaultAgentConfig("codex", map[string]any{"work_dir": "/tmp"}, nil, "")
+
+	e.cmdAgent(p, &Message{SessionKey: "test:agy-alias", ReplyCtx: "ctx"}, []string{"agy"})
+
+	// The alias is normalised at the boundary, so the session and the status
+	// line both name the canonical agent type.
+	if got := e.sessions.GetOrCreateActive("test:agy-alias").GetAgentOverride(); got != "antigravity" {
+		t.Fatalf("agent override = %q, want antigravity", got)
+	}
+	e.cmdAgent(p, &Message{SessionKey: "test:agy-alias", ReplyCtx: "ctx"}, nil)
+	if len(p.sent) != 2 || !strings.Contains(p.sent[1], "`antigravity`") {
+		t.Fatalf("status reply = %q, want the canonical agent name", p.sent)
+	}
+	if strings.Contains(p.sent[1], "`agy`") {
+		t.Fatalf("status reply = %q, must not echo the shorthand back as the agent type", p.sent)
+	}
+}
+
 func TestCmdAgent_RejectsReasoningForAgentsWithoutIt(t *testing.T) {
 	RegisterAgent("gemini", func(opts map[string]any) (Agent, error) {
 		return &stubModelOnlyAgent{model: "gemini-3.1-pro-preview"}, nil
