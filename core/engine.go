@@ -10903,6 +10903,15 @@ func (e *Engine) cmdSteer(p Platform, msg *Message, args []string) bool {
 
 	prompt := e.buildSenderPrompt(text, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	if err := e.sendSteer(p, msg, agentSession, prompt); err != nil {
+		if errors.Is(err, ErrSteerDeferred) {
+			// The guidance cannot be injected right now. Queue it as the next turn's
+			// first message: replying "applied" would be false, and dropping it would
+			// lose what the user typed.
+			slog.Info("steer deferred; queueing guidance", "session", msg.SessionKey)
+			msg.Content = text
+			e.queueMessageForBusySession(p, msg, iKey)
+			return true
+		}
 		slog.Error("steer: send failed", "error", err)
 		e.replySteerError(p, msg, err)
 	}
@@ -10934,6 +10943,14 @@ func (e *Engine) steerBusyMessage(p Platform, msg *Message, interactiveKey strin
 
 	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	if err := e.sendSteer(p, msg, agentSession, prompt); err != nil {
+		// "Not right now" is not a failure: a permission prompt is pending, or a
+		// previous steer is still settling. Return false so the caller's durable
+		// queue path keeps the message; it acknowledges with the neutral
+		// "message received" line, never the "use /steer" hint.
+		if errors.Is(err, ErrSteerDeferred) {
+			slog.Info("busy steer deferred; queueing follow-up", "session", msg.SessionKey)
+			return false
+		}
 		// A busy-message steer is an optimization over the durable FIFO queue.
 		// If the backend rejects it (including unsupported JSON-mode Pi), let
 		// the caller queue the original message instead of dropping it.

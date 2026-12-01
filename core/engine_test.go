@@ -11580,6 +11580,94 @@ func TestCmdSteer_Success_UsesPlatformAcknowledgement(t *testing.T) {
 	}
 }
 
+// A deferred steer is not a failure: it falls through to the caller's durable
+// queue path, which acknowledges with the neutral "message received" line (no
+// "/steer" instruction) and keeps the message for the next turn.
+func TestSteerBusyMessage_DeferredFallsThroughToTheQueue(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	if !session.TryLock() {
+		t.Fatal("failed to mark session busy")
+	}
+	defer session.Unlock()
+	e.interactiveMu.Lock()
+	state := &interactiveState{agentSession: &steerSession{err: ErrSteerDeferred}}
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	if e.steerBusyMessage(p, &Message{SessionKey: key, Content: "guidance", ReplyCtx: "ctx"}, key) {
+		t.Fatal("a deferred steer must fall through so the caller queues it")
+	}
+	// The caller's queue path is what produces the acknowledgement.
+	if !e.queueMessageForBusySession(p, &Message{SessionKey: key, Content: "guidance", ReplyCtx: "ctx"}, key) {
+		t.Fatal("queueing after a deferral must succeed")
+	}
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	queued := len(state.pendingMessages)
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queued messages = %d, want 1", queued)
+	}
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], e.i18n.T(MsgMessageQueued)) {
+		t.Fatalf("reply = %#v, want the neutral queued line", sent)
+	}
+	if strings.Contains(sent[0], "/steer") {
+		t.Fatalf("reply = %q, must not advise /steer", sent[0])
+	}
+}
+
+// A genuine failure keeps the old behaviour: queue the message with the hint.
+func TestSteerBusyMessage_UnsupportedKeepsTheHint(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	if !session.TryLock() {
+		t.Fatal("failed to mark session busy")
+	}
+	defer session.Unlock()
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{agentSession: &steerSession{err: ErrNotSupported}}
+	e.interactiveMu.Unlock()
+
+	if e.steerBusyMessage(p, &Message{SessionKey: key, Content: "guidance", ReplyCtx: "ctx"}, key) {
+		t.Fatal("an unsupported steer must fall through to the queue path")
+	}
+}
+
+// An explicit /steer that is deferred must keep the guidance, not claim success.
+func TestCmdSteer_DeferredQueuesTheGuidance(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	if !session.TryLock() {
+		t.Fatal("failed to mark session busy")
+	}
+	defer session.Unlock()
+	e.interactiveMu.Lock()
+	state := &interactiveState{agentSession: &steerSession{err: ErrSteerDeferred}}
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	if !e.cmdSteer(p, &Message{SessionKey: key, Content: "/steer keep going", ReplyCtx: "ctx"}, []string{"keep", "going"}) {
+		t.Fatal("/steer on a busy session must be handled")
+	}
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	queued := append([]queuedMessage(nil), state.pendingMessages...)
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if len(queued) != 1 || !strings.Contains(queued[0].content, "keep going") {
+		t.Fatalf("queued = %+v, want the guidance preserved for the next turn", queued)
+	}
+}
+
 func TestCmdSteer_AcknowledgementFailureFallsBackToText(t *testing.T) {
 	p := &stubAcknowledgingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
