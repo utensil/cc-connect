@@ -17363,6 +17363,81 @@ func TestCmdAgent_SwitchesToGrok(t *testing.T) {
 	}
 }
 
+func TestCmdAgent_SwitchesToGemini(t *testing.T) {
+	// gemini is a first-class adapter type; `/agent gemini` must pass the
+	// allowlist and hand the switchable agent its own per-backend options.
+	var gotOpts map[string]any
+	RegisterAgent("gemini", func(opts map[string]any) (Agent, error) {
+		gotOpts = opts
+		return &stubModelModeAgent{model: "gemini-3.1-pro-preview"}, nil
+	})
+
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDefaultAgentConfig("codex", map[string]any{
+		"work_dir": "/tmp",
+		"agents": map[string]any{
+			"gemini": map[string]any{
+				"work_dir": "/tmp",
+				"model":    "gemini-3.1-pro-preview",
+				"cmd":      "/Users/example/.local/bin/gemini",
+			},
+		},
+	}, nil, "")
+
+	e.cmdAgent(p, &Message{SessionKey: "test:gemini", ReplyCtx: "ctx"}, []string{"gemini", "gemini-4-neon"})
+
+	s := e.sessions.GetOrCreateActive("test:gemini")
+	if got := s.GetAgentOverride(); got != "gemini" {
+		t.Fatalf("agent override = %q, want gemini", got)
+	}
+	if got := s.GetModelOverride(); got != "gemini-4-neon" {
+		t.Fatalf("model override = %q, want gemini-4-neon", got)
+	}
+	if gotOpts["cmd"] != "/Users/example/.local/bin/gemini" {
+		t.Fatalf("gemini options not applied, got %v", gotOpts)
+	}
+	if len(p.sent) != 1 || !strings.Contains(p.sent[0], "gemini-4-neon") {
+		t.Fatalf("reply = %q, want it to mention the model", p.sent)
+	}
+}
+
+// stubModelOnlyAgent implements ModelSwitcher but not ReasoningEffortSwitcher,
+// which is exactly the gemini shape.
+type stubModelOnlyAgent struct {
+	stubAgent
+	model string
+}
+
+func (a *stubModelOnlyAgent) SetModel(model string) { a.model = model }
+func (a *stubModelOnlyAgent) GetModel() string      { return a.model }
+func (a *stubModelOnlyAgent) AvailableModels(context.Context) []ModelOption {
+	return []ModelOption{{Name: "gemini-3.1-pro-preview"}}
+}
+
+// gemini exposes no reasoning-effort control, so the trailing reasoning arg must
+// be rejected before anything is applied - and the agent switch must not happen.
+func TestCmdAgent_RejectsReasoningForAgentsWithoutIt(t *testing.T) {
+	RegisterAgent("gemini", func(opts map[string]any) (Agent, error) {
+		return &stubModelOnlyAgent{model: "gemini-3.1-pro-preview"}, nil
+	})
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{}, []Platform{p}, "", LangEnglish)
+
+	e.cmdAgent(p, &Message{SessionKey: "test:gemini-r", ReplyCtx: "ctx"}, []string{"gemini", "gemini-4-neon", "high"})
+
+	s := e.sessions.GetOrCreateActive("test:gemini-r")
+	if got := s.GetAgentOverride(); got != "" {
+		t.Fatalf("agent override = %q, want empty after invalid reasoning", got)
+	}
+	if got := s.GetModelOverride(); got != "" {
+		t.Fatalf("model override = %q, want empty after invalid reasoning", got)
+	}
+	if len(p.sent) != 1 || !strings.Contains(p.sent[0], "does not support reasoning effort") {
+		t.Fatalf("reply = %q, want a reasoning-not-supported error", p.sent)
+	}
+}
+
 func TestCmdPath_SetsSessionWorkDir(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	e := NewEngine("test", &stubModelModeAgent{}, []Platform{p}, "", LangEnglish)

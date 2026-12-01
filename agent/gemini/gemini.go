@@ -327,6 +327,18 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "")
+}
+
+// StartSessionWithModel resumes one conversation with a model override without
+// changing the agent-wide default. The engine requires this interface to accept
+// a session-scoped `/model` or `/agent <type> <model>` choice for the next turn;
+// without it the override is stored but silently never applied.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
 	mode := a.mode
@@ -341,6 +353,11 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		if m := a.providers[a.activeIdx].Model; m != "" {
 			model = m
 		}
+	}
+	// An explicit per-session choice outranks both the configured model and the
+	// active provider's model: the user asked for this conversation to run on it.
+	if modelOverride != "" {
+		model = modelOverride
 	}
 	a.mu.Unlock()
 

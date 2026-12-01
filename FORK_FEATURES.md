@@ -504,7 +504,7 @@ the upstream link before removing any fork delta.
 
 ### Session-scoped /agent and /path switching
 
-`/agent <codex|claude|claudecode|pi|grok|reset> [absolute-path]` switches the
+`/agent <codex|claude|claudecode|pi|grok|gemini|reset> [absolute-path]` switches the
 current session's agent type; `/path <absolute-path|reset>` switches the
 current session's work dir. Both are per-session overrides persisted on the
 `Session` row (`agent_override`, `work_dir_override`) and are restored by
@@ -527,6 +527,33 @@ next turn starts fresh on the new agent.
   - **`pi` added to the `/agent` allowlist** (upstream PR allows only
     `codex`/`claudecode`). This is the fork-specific delta that enables
     codex↔pi switching on one Discord bot.
+  - **`gemini` added to the `/agent` allowlist (2026-11-30)** — `grok` was added
+    earlier, see *Native Grok Build*. Both are adapter types this fork ships; a
+    switch is safe because each resumes its own conversation (`grok` over ACP,
+    `gemini` with `--resume <session-id>`) and
+    `[projects.agent.options.agents.<type>]` supplies that type's `cmd`,
+    `model`, and `mode`. `agent/gemini` also implements
+    `core.SessionModelStarter` (`StartSessionWithModel`), because the engine only
+    applies a session-scoped model choice through that interface — with
+    `ModelSwitcher` alone `/agent gemini <model>` would store the override,
+    report success, and keep running the configured model. gemini exposes no
+    reasoning-effort control at all, so `/agent gemini <model> <reasoning>` is
+    rejected before anything is applied.
+  - `allowedAgentTypes()`/`isAllowedAgentType()` in `core/engine.go` are now the
+    single source of truth for that list; `cmdAgent` validates through them
+    instead of a second hand-written switch, so the `/help` text, the helper, and
+    the enforcement cannot drift apart again.
+  - Tests: `TestCmdAgent_SwitchesToGemini` (allowlist + per-type options +
+    model arg), `TestCmdAgent_RejectsReasoningForAgentsWithoutIt` (a
+    `ModelSwitcher`-only agent rejects the reasoning arg and stays unswitched),
+    and `TestStartSessionWithModel_OutranksConfiguredAndProviderModel` in
+    `agent/gemini` (the override reaches `-m` and outranks both the configured
+    and the active provider model).
+  - Residual risk: the engine copies the *base* agent's provider set into a
+    switched agent so `/provider` keeps working across the switch; a gemini
+    session in a project with `[[providers]]` therefore starts on the active
+    provider's model unless a per-session model is given. That plumbing is
+    pre-existing and identical for pi and grok.
   - **Per-agent-type options**: `[projects.agent.options.agents.<type>]` lets
     each switchable backend declare its own `model`/`mode`/`work_dir` etc.
     instead of inheriting the project's single options block, so a codex
@@ -770,8 +797,8 @@ agent worked was queued until the turn ended and `/stop` killed the process.
 ### Combined `/agent <type> [path] [model] [reasoning]`
 
 `/agent` accepts optional trailing `[model] [reasoning]` args so agent, model,
-and reasoning switch in one command: `/agent <codex|claudecode|pi|grok> [path]
-[model] [reasoning]`. Arg[1] is treated as an absolute path when it starts
+and reasoning switch in one command: `/agent <codex|claudecode|pi|grok|gemini>
+[path] [model] [reasoning]`. Arg[1] is treated as an absolute path when it starts
 with `/` or `~`; otherwise it is a model name (bare form), so both
 `/agent pi /path model reasoning` and `/agent pi model reasoning` work.
 
