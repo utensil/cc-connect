@@ -1568,7 +1568,17 @@ app_secret = "your-feishu-app-secret"
 # - "plan":      Read-only plan mode, no execution / 只读规划模式，不做修改
 #
 # Optional: specify a model / 可选：指定模型
+# Leave it empty to follow the CLI's own default; `/model` lists what the
+# installed CLI reports (`gemini models -o json`, CLI >= 0.67), then the Gemini
+# API list when GEMINI_API_KEY is set, then a static fallback. The catalog is
+# discovery only - the model that runs is this option or the CLI default.
+# 留空则跟随 CLI 默认；`/model` 依次使用 CLI 上报的目录（`gemini models -o
+# json`，需 CLI >= 0.67）、设置 GEMINI_API_KEY 时的 Gemini API 列表、静态兜底。
+# 目录只用于展示，真正使用的模型由本选项或 CLI 默认决定。
 # model = "gemini-2.5-flash"
+#
+# Any existing project can also switch per session: `/agent gemini [path] [model]`.
+# 已有项目也可按会话切换：`/agent gemini [路径] [模型]`。
 #
 # # Provider with API key / 使用 API Key 的 Provider
 # [[projects.agent.providers]]
