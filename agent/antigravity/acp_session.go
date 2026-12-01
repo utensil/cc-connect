@@ -64,12 +64,6 @@ func (e *agyACPRPCError) Error() string {
 }
 
 const (
-	// agyACPIdleTimeout bounds a turn that produces NO ACP traffic at all: any
-	// frame (thought, tool, usage, prompt reply) pushes the deadline out, so long
-	// legitimate agent work is never fenced. It is a silence detector, not a
-	// duration cap — a backend that streams keepalives forever is not caught by it.
-	// Configure timeout_mins for a hard per-turn cap.
-	agyACPIdleTimeout = 30 * time.Minute
 	// agyACPStallSettleTimeout bounds how long an ABORTED turn may keep its prompt
 	// unanswered after session/cancel. It is deliberately not used for a working
 	// turn: agy answers a superseded prompt only after the injected turn finishes,
@@ -105,11 +99,7 @@ type agyACPSession struct {
 	permissions       map[string]agyACPPermission
 	// steerPending is true while an injected prompt is unsettled, so two steers
 	// cannot be in flight at once.
-	steerPending bool
-	// settleOnly is set while an aborted turn is settling. It pins the deadline so
-	// the idle window cannot extend it: after /stop agy usually keeps emitting
-	// in-flight frames, and those must not turn a 45 s settle into a 30 min wait.
-	settleOnly            bool
+	steerPending          bool
 	ready                 bool
 	thought               strings.Builder
 	text                  strings.Builder
@@ -419,12 +409,12 @@ func (s *agyACPSession) sendACPPrompt(prompt string, images []core.ImageAttachme
 		return err
 	}
 	if !midTurn {
-		s.settleOnly = false
 		s.turnSequence++
+		// Only a configured timeout_mins bounds a turn. By default an agy turn is
+		// unbounded, like every other lane in this fork: the engine's idle timeout
+		// (projects.idle_timeout_mins, default 2h) is the single silence guard.
 		if s.timeout > 0 {
 			s.armACPTurnTimeout(s.timeout)
-		} else {
-			s.armTurnDeadline(agyACPIdleTimeout, true)
 		}
 	}
 	s.stateMu.Unlock()
@@ -449,16 +439,9 @@ func (s *agyACPSession) sendACPPrompt(prompt string, images []core.ImageAttachme
 // Called with stateMu held. Tightening a deadline never extends the turn; that is
 // what cancel and the settlement window rely on.
 func (s *agyACPSession) armACPTurnTimeout(timeout time.Duration) {
-	s.armTurnDeadline(timeout, false)
-}
-
-// armTurnDeadline arms the fence. extendable=true lets a later call push the
-// deadline out (the idle window, refreshed by ACP traffic); false only ever
-// tightens it.
-func (s *agyACPSession) armTurnDeadline(timeout time.Duration, extendable bool) {
 	deadline := time.Now().Add(timeout)
 	if s.turnTimer != nil {
-		if !extendable && !deadline.Before(s.turnDeadline) {
+		if !deadline.Before(s.turnDeadline) {
 			return
 		}
 		s.turnTimer.Stop()
@@ -570,11 +553,6 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 	if s.ctx.Err() != nil {
 		return
 	}
-	// Any frame proves the backend is alive, so refresh the idle window (only when
-	// no hard per-turn timeout is configured).
-	if s.timeout <= 0 && len(s.prompts) > 0 && !s.settleOnly {
-		s.armTurnDeadline(agyACPIdleTimeout, true)
-	}
 	if message.Method != "" {
 		if message.Method == "session/update" && s.ready {
 			s.updateACP(message.Params)
@@ -648,22 +626,22 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 	}
 	// A superseded prompt answers end_turn immediately, so a reply that leaves
 	// other prompts pending is an acknowledgement, not the end of the turn: the
-	// turn completes when the LAST pending prompt answers. The only wall-clock
-	// bound is the turn deadline armed at turn start - the idle window when no
-	// `timeout_mins` is configured, or that configured hard cap - so a healthy
-	// long turn is never fenced by a second, shorter window here.
+	// turn completes when the LAST pending prompt answers. The only adapter-local
+	// bound is a configured `timeout_mins`; with none set the turn carries no
+	// deadline at all, so a healthy long turn is never fenced by a second,
+	// shorter window here.
 	if len(s.prompts) == 0 {
 		s.finishACPTurn()
 	}
 }
 
 func (s *agyACPSession) finishACPTurn() {
-	s.settleOnly = false
 	s.steerPending = false
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
 		s.turnTimer = nil
 	}
+	s.turnDeadline = time.Time{}
 	s.flushACPThought()
 	s.flushACPText(core.EventText)
 	if s.turnError != nil {
@@ -1062,7 +1040,6 @@ func (s *agyACPSession) RespondPermission(id string, result core.PermissionResul
 func (s *agyACPSession) CancelTurn() error {
 	s.stateMu.Lock()
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
-		s.settleOnly = true
 		s.armACPTurnTimeout(agyACPStallSettleTimeout)
 	}
 	s.stateMu.Unlock()

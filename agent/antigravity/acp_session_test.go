@@ -398,12 +398,12 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 		acp.stateMu.Lock()
 		settled := acp.usage.InputTokens == 100
 		if settled {
-			// A superseded reply must leave the turn on its original deadline (the
-			// idle window here), not a short settlement window: a real turn may
-			// legitimately run for minutes or hours.
-			if remaining := time.Until(acp.turnDeadline); remaining < 10*time.Minute {
+			// A superseded reply must leave the turn on its own (unconfigured)
+			// schedule, never on a short settlement window: a real turn may run for
+			// hours. The fixture then forces the fence to prove the bounded result.
+			if !acp.turnDeadline.IsZero() {
 				acp.stateMu.Unlock()
-				t.Fatalf("superseded reply shrank the turn deadline to %v", remaining)
+				t.Fatalf("superseded reply armed a deadline in %v", time.Until(acp.turnDeadline))
 			}
 			acp.armACPTurnTimeout(time.Millisecond)
 		}
@@ -1151,12 +1151,13 @@ func TestAgyACP_SupersededReplyKeepsTheTurnOpen(t *testing.T) {
 		acp.stateMu.Lock()
 		settled := acp.usage.InputTokens == 100
 		pending := len(acp.prompts)
-		remaining := time.Until(acp.turnDeadline)
+		fenced := !acp.turnDeadline.IsZero()
 		acp.stateMu.Unlock()
 		if settled && pending == 1 {
-			// The superseded ack landed; the steered prompt is still outstanding.
-			if remaining <= agyACPStallSettleTimeout {
-				t.Fatalf("superseded reply shrank the turn deadline to %v (settlement window is back)", remaining)
+			// The superseded ack landed; the steered prompt is still outstanding and
+			// the turn carries no settlement window of its own.
+			if fenced {
+				t.Fatal("superseded reply armed a deadline (settlement window is back)")
 			}
 			break
 		}
@@ -1363,9 +1364,11 @@ func TestAgyACP_SecondSteerIsDeferred(t *testing.T) {
 	}
 }
 
-// With no timeout_mins the turn is bounded by an idle window that ACP traffic
-// refreshes, instead of the old hard 15-minute fence.
-func TestAgyACP_IdleWindowRefreshesOnTraffic(t *testing.T) {
+// Without timeout_mins a turn carries no fence of its own: long agy work is
+// bounded only by the engine's idle timeout, like pi, codex and claude. This
+// pins the removal of both the old hard 15-minute cap and its 30-minute
+// silence-detector successor, either of which would kill a working turn.
+func TestAgyACP_NoDefaultTurnFence(t *testing.T) {
 	s := startAgyACPFixture(t)
 	acp := s.(*agyACPSession)
 	if err := s.Send("first", nil, nil); err != nil {
@@ -1373,27 +1376,19 @@ func TestAgyACP_IdleWindowRefreshesOnTraffic(t *testing.T) {
 	}
 	nextAgyACPEvent(t, s, core.EventToolUse)
 
-	acp.stateMu.Lock()
-	before := time.Until(acp.turnDeadline)
-	// Pretend the turn is nearly expired, then let a real frame arrive.
-	acp.armTurnDeadline(time.Minute, false)
-	acp.stateMu.Unlock()
-	if before <= 0 || before < 25*time.Minute {
-		t.Fatalf("default deadline = %v, want the ~30m idle window", before)
-	}
-
+	// Frames must not arm anything either.
 	acp.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tick"}}}}`))
 
 	acp.stateMu.Lock()
-	after := time.Until(acp.turnDeadline)
+	timer, deadline := acp.turnTimer, acp.turnDeadline
 	acp.stateMu.Unlock()
-	if after < 25*time.Minute {
-		t.Fatalf("deadline was not refreshed by a frame: before=%v after=%v", before, after)
+	if timer != nil || !deadline.IsZero() {
+		t.Fatalf("unconfigured turn armed a fence: timer=%v deadline in %v", timer, time.Until(deadline))
 	}
 }
 
-// After /stop the settle window is pinned: in-flight frames must not push the
-// deadline back out to the idle window.
+// After /stop the settle window is pinned: nothing (including in-flight frames)
+// may push the deadline back out.
 func TestAgyACP_CancelSettleWindowIsNotExtendedByTraffic(t *testing.T) {
 	s := startAgyACPFixture(t)
 	acp := s.(*agyACPSession)
