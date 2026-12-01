@@ -45,8 +45,13 @@ type Agent struct {
 	// discoveredModels caches the first non-empty catalog the CLI reported for
 	// this agent. An empty answer is never stored, so a failed probe is retried.
 	discoveredModels []core.ModelOption
-	sessionEnv       []string
-	mu               sync.RWMutex
+
+	// usageReport caches the last quota probe so the reply footer (1.5s budget)
+	// never spawns agy on its own.
+	usageReport    *core.UsageReport
+	usageFetchedAt time.Time
+	sessionEnv     []string
+	mu             sync.RWMutex
 }
 
 func New(opts map[string]any) (core.Agent, error) {
