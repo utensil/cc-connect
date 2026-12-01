@@ -3,6 +3,7 @@ package gemini
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -40,7 +41,13 @@ type Agent struct {
 	providers    []core.ProviderConfig
 	activeIdx    int
 	sessionEnv   []string
-	mu           sync.RWMutex
+
+	// discoveredModels caches the first non-empty catalog (CLI-reported or API)
+	// for this agent's lifetime. An empty result is never stored, so a probe that
+	// failed (pre-0.67 CLI, wrapper command) is retried on the next call.
+	discoveredModels []core.ModelOption
+
+	mu sync.RWMutex
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -106,6 +113,8 @@ func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.workDir = dir
+	// The project's own .gemini/settings.json can change the reported catalog.
+	a.discoveredModels = nil
 	slog.Info("gemini: work_dir changed", "work_dir", dir)
 }
 
@@ -138,16 +147,128 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
-	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+	if models := a.cliCatalog(ctx); len(models) > 0 {
 		return models
 	}
-	// Matches Gemini CLI's own "Select Model" list.
+	return geminiFallbackModels()
+}
+
+// cliCatalog returns the model catalog the installed CLI reports for the
+// signed-in account, which is the only source that knows about preview, GA, and
+// account-gated models. It falls back to the API list (GEMINI_API_KEY) and then
+// to the static catalog in geminiFallbackModels.
+func (a *Agent) cliCatalog(ctx context.Context) []core.ModelOption {
+	a.mu.RLock()
+	cached := a.discoveredModels
+	a.mu.RUnlock()
+	if len(cached) > 0 {
+		return cached
+	}
+
+	models := a.discoverModelsFromCLI(ctx)
+	if len(models) == 0 {
+		models = a.fetchModelsFromAPI(ctx)
+	}
+	if len(models) == 0 {
+		return nil
+	}
+
+	a.mu.Lock()
+	a.discoveredModels = models
+	a.mu.Unlock()
+	return models
+}
+
+// discoverModelsFromCLI runs `gemini models -o json` (CLI >= 0.67). The flag
+// exits before the TUI/auth refresh, so stdout is clean JSON. Older CLIs reject
+// the subcommand and yield no models.
+func (a *Agent) discoverModelsFromCLI(ctx context.Context) []core.ModelOption {
+	a.mu.RLock()
+	cmd := a.cmd
+	extraArgs := append([]string{}, a.cliExtraArgs...)
+	workDir := a.workDir
+	extraEnv := append([]string(nil), a.configEnv...)
+	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	extraEnv = append(extraEnv, a.sessionEnv...)
+	a.mu.RUnlock()
+
+	args := append(append([]string{}, extraArgs...), "models", "-o", "json")
+	c := exec.CommandContext(ctx, cmd, args...)
+	c.Dir = workDir
+	c.Env = core.MergeEnv(os.Environ(), extraEnv)
+	out, err := c.Output()
+	if err != nil {
+		// A pre-0.67 CLI rejects the subcommand; surface its first stderr line so
+		// a persistently failing probe is diagnosable at debug level.
+		stderr := ""
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if line, _, _ := strings.Cut(strings.TrimSpace(string(exitErr.Stderr)), "\n"); line != "" {
+				stderr = line
+			}
+		}
+		slog.Debug("gemini: model discovery failed", "cmd", cmd, "error", err, "stderr", stderr)
+		return nil
+	}
+	return parseModelCatalog(out)
+}
+
+// parseModelCatalog decodes the `gemini models -o json` payload, which is an
+// array of model records. Any other shape yields no models so the caller can
+// fall back rather than report a partial catalog.
+func parseModelCatalog(data []byte) []core.ModelOption {
+	type record struct {
+		ModelID     string `json:"modelId"`
+		ID          string `json:"id"`
+		DisplayName string `json:"displayName"`
+		Description string `json:"description"`
+	}
+	var records []record
+	if err := json.Unmarshal(data, &records); err != nil {
+		return nil
+	}
+
+	seen := make(map[string]bool, len(records))
+	models := make([]core.ModelOption, 0, len(records))
+	for _, r := range records {
+		// Model ids only. A `name` field is a display string on most CLIs and
+		// would produce ids that `/model <id>` cannot resolve.
+		name := firstNonEmpty(r.ModelID, r.ID)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		models = append(models, core.ModelOption{
+			Name: name,
+			Desc: firstNonEmpty(r.DisplayName, r.Description),
+		})
+	}
+	return models
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// geminiFallbackModels mirrors the CLI's own selectable list closely enough to
+// stay useful when no catalog can be discovered. It is deliberately a catalog,
+// not a default: the configured `model` option (or the CLI default) decides
+// which model actually runs.
+// Mirrors the selectable list of Gemini CLI 0.71 (`models.ts`), minus preview
+// entries that require account access. Refreshed catalogues come from discovery;
+// this list only answers when no probe works.
+func geminiFallbackModels() []core.ModelOption {
 	return []core.ModelOption{
 		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
-		{Name: "gemini-3-flash-preview", Desc: "Gemini 3 Flash Preview"},
+		{Name: "gemini-3.5-flash", Desc: "Gemini 3.5 Flash"},
+		{Name: "gemini-3.1-flash-lite", Desc: "Gemini 3.1 Flash Lite"},
 		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
 		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
-		{Name: "gemini-2.5-flash-lite", Desc: "Gemini 2.5 Flash Lite"},
 	}
 }
 
@@ -347,6 +468,9 @@ func (a *Agent) SetProviders(providers []core.ProviderConfig) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.providers = providers
+	// The probe environment follows the active provider, so a stale catalog can
+	// list models the new backend cannot serve.
+	a.discoveredModels = nil
 }
 
 func (a *Agent) SetActiveProvider(name string) bool {
@@ -354,12 +478,14 @@ func (a *Agent) SetActiveProvider(name string) bool {
 	defer a.mu.Unlock()
 	if name == "" {
 		a.activeIdx = -1
+		a.discoveredModels = nil
 		slog.Info("gemini: provider cleared")
 		return true
 	}
 	for i, p := range a.providers {
 		if p.Name == name {
 			a.activeIdx = i
+			a.discoveredModels = nil
 			slog.Info("gemini: provider switched", "provider", name)
 			return true
 		}
@@ -401,6 +527,90 @@ func (a *Agent) providerEnvLocked() []string {
 }
 
 // ── Session listing ─────────────────────────────────────────────
+
+// GetSessionHistory reads the saved Gemini conversation for /history after a
+// switch, so a session moved by /agent or /switch can show what the Gemini CLI
+// already has instead of an empty transcript.
+func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("gemini: cannot determine home dir: %w", err)
+	}
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", geminiProjectSlug(a.GetWorkDir()), "chats")
+	files, err := os.ReadDir(chatsDir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("gemini: read chats dir: %w", err)
+	}
+
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(chatsDir, file.Name()))
+		if err != nil {
+			slog.Warn("gemini: skip unreadable session file", "path", file.Name(), "error", err)
+			continue
+		}
+		var sf sessionFile
+		if err := json.Unmarshal(data, &sf); err != nil || sf.SessionID != sessionID || sf.Kind == "subagent" {
+			continue
+		}
+		var history []core.HistoryEntry
+		for _, msg := range sf.Messages {
+			role := "assistant"
+			switch msg.Type {
+			case "user":
+				role = "user"
+			case "gemini", "assistant":
+			default:
+				continue
+			}
+			if content := strings.TrimSpace(msg.textContent()); content != "" {
+				history = append(history, core.HistoryEntry{Role: role, Content: content})
+			}
+		}
+		if limit > 0 && len(history) > limit {
+			history = history[len(history)-limit:]
+		}
+		return history, nil
+	}
+	return nil, fmt.Errorf("gemini: session %q not found", sessionID)
+}
+
+// WorkspaceAgentOptions keeps this agent's settings when the engine builds a
+// per-workspace agent, so a multi-workspace project keeps its model, mode,
+// binary, and env instead of falling back to project defaults.
+func (a *Agent) WorkspaceAgentOptions() map[string]any {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	opts := map[string]any{
+		"model":        a.model,
+		"mode":         a.mode,
+		"timeout_mins": int64(a.timeout / time.Minute),
+	}
+	if a.cmd != "" {
+		// core.ParseCmdOpts takes a string; join so extra args survive the
+		// round trip through strings.Fields.
+		opts["cmd"] = strings.Join(append([]string{a.cmd}, a.cliExtraArgs...), " ")
+	}
+	if len(a.configEnv) > 0 {
+		env := make(map[string]string, len(a.configEnv))
+		for _, entry := range a.configEnv {
+			if key, value, ok := strings.Cut(entry, "="); ok {
+				env[key] = value
+			}
+		}
+		opts["env"] = env
+	}
+	return opts
+}
 
 // geminiProjectSlug looks up the directory name Gemini CLI uses under ~/.gemini/tmp/
 // for a given project path. It reads ~/.gemini/projects.json (the CLI's slug registry)

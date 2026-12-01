@@ -714,6 +714,59 @@ agent worked was queued until the turn ended and `/stop` killed the process.
   Supersedes the headless transport as the default; `backend = "headless"`
   keeps that path available for rollback.
 
+### Gemini CLI model catalog and headless parity
+
+`agent/gemini` drives Google's Gemini CLI headlessly (one
+`gemini -p --output-format stream-json` process per turn, resumed with
+`--resume <session-id>`) and is reachable per session with `/agent gemini
+[path] [model]`.
+
+- Model catalog: `AvailableModels` now asks the installed CLI
+  (`gemini models -o json`, available from CLI 0.67) instead of only serving a
+  hardcoded list, so `/model` reflects the preview/GA models the signed-in
+  account can actually run. Precedence is configured provider models → CLI
+  catalog → Gemini API list when `GEMINI_API_KEY`/`GOOGLE_API_KEY` is set → a
+  static fallback that mirrors Gemini CLI 0.71's selectable list. Only a
+  non-empty answer is cached, and it is cached for that agent's lifetime: a
+  probe that failed (pre-0.67 CLI, wrapper command that prints non-JSON) is
+  retried on the next call, but once anything answered — including the API list
+  — the CLI is not probed again until the agent is rebuilt (`/restart`, config
+  reload). A provider switch, a `/path` switch, or `SetProviders` clears the
+  cache because the probe environment follows the active provider and the
+  project's own `.gemini/settings.json`. The catalog is discovery only: which
+  model actually runs is still decided by the configured `model` option
+  (empty = the CLI's own default), never by the adapter.
+- Why: the previous list stopped at `gemini-3-flash-preview`, so `/model`
+  offered models the CLI no longer routed to and hid the ones it did. Model
+  ids the CLI does not list yet (for example a newly GA'd API model) still run
+  through `-m`, and can be given a name for `/model` through the CLI's own
+  `modelConfigs` alias settings — the adapter does not hardcode them.
+- Headless parity with the other adapters, ported from upstream
+  (`0876ac66`, `c3079ad3`): `GetSessionHistory` reads
+  `~/.gemini/tmp/<slug>/chats/*.json` so `/history` survives a switch, and
+  `WorkspaceAgentOptions` keeps `model`/`mode`/`cmd`/`env`/`timeout_mins` when
+  the engine builds a per-workspace agent. Upstream's attachment refactor was
+  **not** ported: it depends on the upstream `AgentSession.Send(…, messageID,
+  …)` signature, which would touch every adapter for no Gemini-specific gain.
+- Tests: `TestParseModelCatalog` (payload shapes, duplicates, empty ids),
+  `TestAvailableModels_PrefersConfiguredThenDiscoveredCatalog`,
+  `TestAvailableModels_FallsBackToStaticCatalogWhenDiscoveryFails` (a failure is
+  not cached), `TestAvailableModels_DiscoversFromTheCLI` (pins the
+  `models -o json` argv and the parsed catalog end to end through a fake CLI),
+  `TestAvailableModels_CommandFailureIsNotCached` (non-zero exit falls back and
+  is not cached), `TestGetSessionHistory` (flexible `content` field, a
+  `kind = "subagent"` record carrying the same session id, `limit` tail
+  semantics, unknown session), `TestWorkspaceAgentOptions`.
+- Residual risk: a wrapper script that prints non-JSON on `models -o json` falls
+  back to the API/static list, and a wrapper that hangs is bounded by the
+  caller's context — `/model` and the model card pass 10 s, the two
+  card-render paths in `core` pass 3 s, so a pre-0.67 CLI can add that much
+  latency to each render until something answers. The CLI payload shape is
+  parsed from `modelId`/`id` only (never a display `name`), so an unexpected
+  shape degrades to the fallback instead of producing unusable ids. gemini has
+  no reasoning-effort control, so `/reasoning` reports "not supported" and
+  `/agent gemini <model> <reasoning>` is rejected before anything is applied.
+
 ### Combined `/agent <type> [path] [model] [reasoning]`
 
 `/agent` accepts optional trailing `[model] [reasoning]` args so agent, model,
