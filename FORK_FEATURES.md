@@ -1057,6 +1057,38 @@ imports that work instead of reimplementing it.
   Antigravity caps Gemini 4 Neon at 512K context (not the 1M of the API), and
   `--effort max` is refused by the CLI on every model.
 
+### A failed `/agent` override fails the turn instead of running the base agent
+
+When a session's `/agent <type>` (or `/path`) override could not be built — the
+requested CLI is missing, or the type is unknown — the engine used to log the
+build error and carry on with the project's base agent. The session's
+`model_override`, however, still belonged to the requested agent, so a
+`grok-4.7` session silently ran Codex and failed with
+`The 'grok-4.7' model is not supported when using Codex with a ChatGPT account.`
+(seen 2026-12-15 after a disk reclaim deleted the live grok binary; the same
+shape appeared earlier with `gemini-4-neon` on a codex session).
+
+- `getOrCreateInteractiveStateWith` now returns the build error and the turn
+  reports it (`❌ Error: grok: "~/.grok/bin/grok" CLI not found in PATH …`)
+  instead of starting the base agent.
+- `sessionAgentFor` returns the error too, so `/model`, `/mode`, `/reasoning`,
+  `/provider`, `/current` and `/status` name the real problem rather than acting
+  on the base agent's model list.
+- `/model <name>` refuses a name the effective agent does not advertise when that
+  agent has a non-empty catalogue: `❌ \`<name>\` is not in this agent's model
+  list. Send \`/model\` to see what is available.` A model supplied by the active
+  provider, and any id containing `/` (provider-scoped, never looked up), are
+  accepted unchanged. Trade-off: an unlisted id without a `/` — a brand-new
+  OpenAI model on a codex build whose catalogue predates it, say — is now refused
+  where it used to reach the CLI; list it on a provider to keep it switchable.
+  The combined `/agent <type> <model>` form still passes an unlisted name
+  through; closing that is a separate, smaller change.
+- Tests: `TestSessionAgentFor_BuildFailureReturnsError`,
+  `TestGetOrCreateInteractiveState_BuildFailureReturnsError`,
+  `TestCmdModel_BuildFailureIsReportedNotSwallowed`,
+  `TestCmdModel_RejectsModelOutsideTheCatalogue`,
+  `TestCmdModel_CatalogueNameAndSlashIdStillSwitch`.
+
 ### Combined `/agent <type> [path] [model] [reasoning]`
 
 `/agent` accepts optional trailing `[model] [reasoning]` args so agent, model,

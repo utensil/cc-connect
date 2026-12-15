@@ -5143,7 +5143,7 @@ func TestCmdModel_SessionOverrideSurvivesDefaultChangeAndResume(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"gpt"})
 	e.cmdModel(p, msg, []string{"default", "gpt-4.1-mini"})
-	state := e.getOrCreateInteractiveStateWith(msg.SessionKey, p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith(msg.SessionKey, p, "ctx", session, e.sessions, nil, "")
 	if state.agentSession == nil {
 		t.Fatal("expected resumed agent session")
 	}
@@ -8128,7 +8128,7 @@ func TestSessionMismatch_RecyclesStaleAgent(t *testing.T) {
 	// The active Session now wants a DIFFERENT agent session ID.
 	session := &Session{AgentSessionID: "new-agent-id"}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 
 	if state.agentSession == oldSess {
 		t.Fatal("expected stale agent session to be replaced")
@@ -8165,7 +8165,7 @@ func TestSessionClearedAfterNew_RecyclesAliveAgent(t *testing.T) {
 
 	session := &Session{AgentSessionID: ""}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 	if state.agentSession == oldSess {
 		t.Fatal("expected stale agent to be recycled when AgentSessionID was cleared")
 	}
@@ -8200,7 +8200,7 @@ func TestSessionMismatch_ReusesWhenIDsMatch(t *testing.T) {
 
 	session := &Session{AgentSessionID: "matching-id"}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 	if state != existingState {
 		t.Fatal("expected existing state to be reused when session IDs match")
 	}
@@ -8218,7 +8218,7 @@ func TestSessionIDWriteback_ImmediateAfterStartSession(t *testing.T) {
 	key := "test:user1"
 	session := &Session{AgentSessionID: ""} // empty — no prior binding
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	_, _ = e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 
 	got := session.GetAgentSessionID()
 
@@ -8239,7 +8239,7 @@ func TestSessionIDWriteback_MapsSessionName(t *testing.T) {
 	key := "test:user1"
 	session := e.sessions.NewSession(key, "我的自定义会话")
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	_, _ = e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 
 	got := e.sessions.GetSessionName("agent-uuid-456")
 	if got != "我的自定义会话" {
@@ -8261,7 +8261,7 @@ func TestSessionIDWriteback_TracksLiveForkedID(t *testing.T) {
 	key := "test:user1"
 	session := &Session{AgentSessionID: "existing-uuid"}
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	_, _ = e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 
 	got := session.GetAgentSessionID()
 
@@ -8287,7 +8287,7 @@ func TestInteractiveWriteBack_TracksForkedSessionID(t *testing.T) {
 	// Session already holds the original (now stale) ID from a prior turn.
 	session := &Session{AgentSessionID: "orig-id", AgentType: "controllable"}
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	_, _ = e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 
 	if got := session.GetAgentSessionID(); got != "forked-id" {
 		t.Fatalf("AgentSessionID = %q, want %q — must track the live forked ID", got, "forked-id")
@@ -8309,7 +8309,7 @@ func TestInteractiveWriteBack_NamingBindsOnlyOnFirstAssignment(t *testing.T) {
 	session := &Session{Name: "my-feature", AgentType: "controllable"}
 
 	// First assignment: name should bind to first-id.
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	_, _ = e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 	if got := e.sessions.GetSessionName("first-id"); got != "my-feature" {
 		t.Fatalf("first-id name = %q, want %q on first assignment", got, "my-feature")
 	}
@@ -8322,7 +8322,7 @@ func TestInteractiveWriteBack_NamingBindsOnlyOnFirstAssignment(t *testing.T) {
 	delete(e.interactiveStates, key) // force a fresh start path
 	e.interactiveMu.Unlock()
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	_, _ = e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 	if got := session.GetAgentSessionID(); got != "forked-id" {
 		t.Fatalf("AgentSessionID = %q, want %q after fork", got, "forked-id")
 	}
@@ -8389,7 +8389,7 @@ func TestResumeFallback_ClearsStaleSessionID(t *testing.T) {
 	// Session has a stale AgentSessionID from a previously killed agent.
 	session := &Session{AgentSessionID: "stale-id", AgentType: "controllable"}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
 
 	// The new agent session should be the fresh one.
 	if state.agentSession != freshSess {
@@ -8430,7 +8430,7 @@ func TestStaleGoroutineCleanup_RaceSimulation(t *testing.T) {
 
 	// Step 3: New turn creates Session B and calls getOrCreateInteractiveStateWith.
 	sessionB := &Session{AgentSessionID: ""}
-	newState := e.getOrCreateInteractiveStateWith(key, p, "ctx", sessionB, e.sessions, nil, "")
+	newState, _ := e.getOrCreateInteractiveStateWith(key, p, "ctx", sessionB, e.sessions, nil, "")
 
 	// Verify S2 is in the map.
 	e.interactiveMu.Lock()
@@ -8908,7 +8908,7 @@ func TestResumeFailureFallbackToFreshSession(t *testing.T) {
 	session.SetAgentSessionID("old-session-id", "stub")
 
 	p := &stubPlatformEngine{n: "test"}
-	state := e.getOrCreateInteractiveStateWith("test:user1", p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith("test:user1", p, "ctx", session, e.sessions, nil, "")
 
 	if state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil after fallback")
@@ -8959,7 +8959,7 @@ func TestResumeFailureFallbackNotifiesUserAndKeepsFailedSessionID(t *testing.T) 
 	session.SetAgentSessionID("oversized-session-id", "stub")
 
 	p := &stubPlatformEngine{n: "test"}
-	state := e.getOrCreateInteractiveStateWith("test:resume-notice", p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith("test:resume-notice", p, "ctx", session, e.sessions, nil, "")
 
 	if state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil after fallback")
@@ -9000,7 +9000,7 @@ func TestResumeFailureFallbackNotifiesUserAndKeepsFailedSessionID(t *testing.T) 
 	session2 := e2.sessions.GetOrCreateActive("test:resume-notice-generic")
 	session2.SetAgentSessionID("other-session-id", "stub")
 	p2 := &stubPlatformEngine{n: "test"}
-	if state := e2.getOrCreateInteractiveStateWith("test:resume-notice-generic", p2, "ctx", session2, e2.sessions, nil, ""); state.agentSession == nil {
+	if state, _ := e2.getOrCreateInteractiveStateWith("test:resume-notice-generic", p2, "ctx", session2, e2.sessions, nil, ""); state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil after generic fallback")
 	}
 	sent2 := p2.getSent()
@@ -9032,7 +9032,7 @@ func TestFreshSessionWithoutSavedSessionIDStartsFresh(t *testing.T) {
 	session := e.sessions.GetOrCreateActive("test:user2")
 
 	p := &stubPlatformEngine{n: "test"}
-	state := e.getOrCreateInteractiveStateWith("test:user2", p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith("test:user2", p, "ctx", session, e.sessions, nil, "")
 
 	if state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil")
@@ -9069,7 +9069,7 @@ func TestWorkspaceReconnectWithSavedSessionIDUsesExactResume(t *testing.T) {
 	session.SetAgentSessionID("saved-session-id", "stub")
 
 	p := &stubPlatformEngine{n: "test"}
-	state := e.getOrCreateInteractiveStateWith("test:user3", p, "ctx", session, e.sessions, nil, "")
+	state, _ := e.getOrCreateInteractiveStateWith("test:user3", p, "ctx", session, e.sessions, nil, "")
 
 	if state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil")
@@ -17871,4 +17871,141 @@ func TestTurn_NoTextSendsNoMessage(t *testing.T) {
 	if sent := runEmptyTurn(t); len(sent) != 0 {
 		t.Fatalf("sent %v, want nothing for a turn with no text", sent)
 	}
+}
+
+// A session whose /agent override cannot be built (a missing CLI, an unknown
+// type) must fail loudly. Falling back to the base agent sent the override's
+// module to a different CLI: typing grok-4.7 on a codex session reported
+// "The 'grok-4.7' model is not supported when using Codex" instead of naming
+// the real problem.
+func TestSessionAgentFor_BuildFailureReturnsError(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{model: "base-model"}, []Platform{p}, "", LangEnglish)
+	s := e.sessions.GetOrCreateActive("test:user1")
+	s.SetAgentOverride("no-such-agent")
+
+	agent, err := e.sessionAgentFor(&Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, e.agent, e.sessions)
+	if err == nil {
+		t.Fatalf("sessionAgentFor = %v, want an error for an unbuildable override", agent)
+	}
+	if agent != nil {
+		t.Fatalf("sessionAgentFor returned %v alongside the error, want nil", agent)
+	}
+}
+
+func TestGetOrCreateInteractiveState_BuildFailureReturnsError(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{model: "base-model"}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	session.SetAgentOverride("no-such-agent")
+
+	state, err := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	if err == nil {
+		t.Fatalf("getOrCreateInteractiveStateWith succeeded (%v), want the build error", state)
+	}
+	if state != nil {
+		t.Fatalf("state = %v, want nil when the override cannot be built", state)
+	}
+}
+
+func TestCmdModel_BuildFailureIsReportedNotSwallowed(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{model: "base-model"}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+	e.sessions.GetOrCreateActive(key).SetAgentOverride("no-such-agent")
+
+	e.cmdModel(p, &Message{SessionKey: key, ReplyCtx: "ctx"}, []string{"some-model"})
+
+	sent := p.getSent()
+	if len(sent) == 0 {
+		t.Fatal("expected a reply naming the build error")
+	}
+	if !strings.Contains(sent[0], "no-such-agent") {
+		t.Fatalf("reply = %q, want it to name the unbuildable agent", sent[0])
+	}
+	if got := e.sessions.GetOrCreateActive(key).GetModelOverride(); got != "" {
+		t.Fatalf("model override = %q, want none (the command must not act on the base agent)", got)
+	}
+}
+
+// The reported incident: /model grok-4.7 accepted on a codex session because
+// the name was passed through unchanged. A name the agent does not advertise is
+// now refused before anything is stored.
+func TestCmdModel_RejectsModelOutsideTheCatalogue(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubSessionModelAgent{stubModelModeAgent: stubModelModeAgent{model: "gpt-4.1-mini"}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+
+	e.cmdModel(p, &Message{SessionKey: key, ReplyCtx: "ctx"}, []string{"grok-4.7"})
+
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "grok-4.7") || !strings.Contains(sent[0], "/model") {
+		t.Fatalf("reply = %q, want the unknown-model message", sent)
+	}
+	if got := e.sessions.GetOrCreateActive(key).GetModelOverride(); got != "" {
+		t.Fatalf("session model override = %q, want none after a rejected name", got)
+	}
+	if got := agent.GetModel(); got != "gpt-4.1-mini" {
+		t.Fatalf("agent model = %q, want unchanged gpt-4.1-mini", got)
+	}
+}
+
+// A name the agent's catalogue knows still switches, and an id containing a
+// slash (a provider-scoped model) is never looked up or rejected.
+func TestCmdModel_CatalogueNameAndSlashIdStillSwitch(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubSessionModelAgent{stubModelModeAgent: stubModelModeAgent{model: "gpt-4.1-mini"}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+
+	e.cmdModel(p, &Message{SessionKey: key, ReplyCtx: "ctx"}, []string{"gpt-4.1"})
+	if got := e.sessions.GetOrCreateActive(key).GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("override = %q, want gpt-4.1 from the catalogue", got)
+	}
+
+	e.cmdModel(p, &Message{SessionKey: key, ReplyCtx: "ctx"}, []string{"anthropic/claude-sonnet-4-5"})
+	if got := e.sessions.GetOrCreateActive(key).GetModelOverride(); got != "anthropic/claude-sonnet-4-5" {
+		t.Fatalf("override = %q, want the slash id passed through unchanged", got)
+	}
+}
+
+// The headline behaviour: a turn in a session whose /agent override cannot be
+// built reports the build error once, runs no base-agent turn, and leaves the
+// session usable for the next message.
+func TestProcessInteractiveMessage_UnbuildableOverrideReportsOnceAndKeepsSessionUsable(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubModelModeAgent{model: "base-model"}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	session.SetAgentOverride("no-such-agent")
+	if !session.TryLock() {
+		t.Fatal("failed to lock session")
+	}
+
+	err := e.processInteractiveMessageWith(p, &Message{
+		Platform:   "test",
+		SessionKey: key,
+		UserID:     "user1",
+		Content:    "hello",
+		ReplyCtx:   "ctx",
+	}, session, e.agent, e.sessions, key, "", "")
+
+	if err == nil || !strings.Contains(err.Error(), "no-such-agent") {
+		t.Fatalf("processInteractiveMessageWith error = %v, want the build error", err)
+	}
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "no-such-agent") {
+		t.Fatalf("replies = %q, want exactly one reply naming the unbuildable agent", sent)
+	}
+	// Only the user entry: no assistant turn was produced.
+	if got := session.HistoryLen(); got != 1 {
+		t.Fatalf("history entries = %d, want 1 (the user message only)", got)
+	}
+	// The early return must release the session lock.
+	if !session.TryLock() {
+		t.Fatal("session stayed locked after the failed turn")
+	}
+	session.Unlock()
 }
