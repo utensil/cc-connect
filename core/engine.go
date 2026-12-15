@@ -1041,20 +1041,24 @@ func (e *Engine) buildSessionAgent(s *Session) (Agent, error) {
 // and /path overrides on top of the base (project/workspace) agent. Commands
 // like /model, /mode, /reasoning, /provider and the display commands must use
 // it so they operate on the agent the session actually runs, not e.agent.
-func (e *Engine) sessionAgentFor(msg *Message, base Agent, sessions *SessionManager) Agent {
+//
+// A build error is returned, never swallowed: when the session's agent cannot
+// be constructed (missing CLI, unknown type) the command must say so instead of
+// silently acting on the base agent's model list.
+func (e *Engine) sessionAgentFor(msg *Message, base Agent, sessions *SessionManager) (Agent, error) {
 	if sessions == nil || msg == nil {
-		return base
+		return base, nil
 	}
 	s := sessions.GetOrCreateActive(msg.SessionKey)
 	if s.GetAgentOverride() == "" && s.GetWorkDirOverride() == "" {
-		return base
+		return base, nil
 	}
 	built, err := e.buildSessionAgentFrom(base, s)
 	if err != nil {
 		slog.Error("sessionAgentFor: failed to build session agent", "error", err, "session_key", msg.SessionKey)
-		return base
+		return nil, err
 	}
-	return built
+	return built, nil
 }
 
 // SetShell configures the shell binary, flag, and shell profile used for exec.
@@ -1849,7 +1853,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	prevHistLen := session.HistoryLen()
-	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey)
+	if runErr := e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey); runErr != nil {
+		return fmt.Errorf("cron job %q: %w", job.ID, runErr)
+	}
 	// Same empty-response detection as the useNewSession path above.
 	if !job.Mute && session.HistoryLen() < prevHistLen+2 {
 		return fmt.Errorf("cron job %q produced an empty response", job.ID)
@@ -3932,7 +3938,12 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	if agent != e.agent {
 		agentOverride = agent
 	}
-	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey)
+	state, err := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey)
+	if err != nil {
+		slog.Error("failed to start session agent", "error", err, "session_key", interactiveKey)
+		e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+		return err
+	}
 
 	// Set workspaceDir on the state for idle reaper identification
 	if workspaceDir != "" {
@@ -4205,7 +4216,7 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 
 // When agentOverride is non-nil it is used instead of e.agent to start the session.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
-func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string) *interactiveState {
+func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string) (*interactiveState, error) {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 
@@ -4224,7 +4235,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
 		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
 		if !needRecycle {
-			return state
+			return state, nil
 		}
 		// Tear down the stale agent so we start one that matches the Session below.
 		slog.Info("interactive session mismatch, recycling",
@@ -4248,12 +4259,16 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	}
 
 	// Apply session-scoped /agent and /path overrides. buildSessionAgentFrom
-	// returns the base agent unchanged when no override is set; on a build
-	// error keep the base agent so the turn still works.
+	// returns the base agent unchanged when no override is set. When the
+	// override cannot be built (a missing CLI, an unknown agent type) the turn
+	// must fail with that error: running the base agent instead would apply the
+	// session's model override for the requested agent to a different backend
+	// (grok-4.7 sent to Codex) and report a misleading error.
 	if built, err := e.buildSessionAgentFrom(agent, session); err == nil {
 		agent = built
 	} else {
 		slog.Error("failed to build session agent", "error", err, "session_key", sessionKey)
+		return nil, err
 	}
 
 	ccKey := sessionKey
@@ -4299,7 +4314,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 		state = newState
 		e.interactiveStates[sessionKey] = state
-		return state
+		return state, nil
 	}
 
 	// Restore the agent's active provider from the session before starting a
@@ -4376,7 +4391,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
-			return state
+			return state, nil
 		}
 	}
 	if startElapsed >= slowAgentStart {
@@ -4432,7 +4447,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		},
 	})
 
-	return state
+	return state, nil
 }
 
 // freshStartNoticeKey picks the user-facing notice for a resume failure that
@@ -9123,7 +9138,11 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 			return
 		}
-		agent = e.sessionAgentFor(msg, agent, sessions)
+		agent, err = e.sessionAgentFor(msg, agent, sessions)
+		if err != nil {
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+			return
+		}
 		s := sessions.GetOrCreateActive(msg.SessionKey)
 		agentID := s.GetAgentSessionID()
 		if agentID == "" {
@@ -9144,7 +9163,11 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 			return
 		}
-		agent = e.sessionAgentFor(msg, agent, sessions)
+		agent, err = e.sessionAgentFor(msg, agent, sessions)
+		if err != nil {
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+			return
+		}
 		platNames := make([]string, len(e.platforms))
 		for i, pl := range e.platforms {
 			platNames[i] = pl.Name()
@@ -10168,7 +10191,11 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	agent = e.sessionAgentFor(msg, agent, sessions)
+	agent, err = e.sessionAgentFor(msg, agent, sessions)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+		return
+	}
 
 	switcher, ok := agent.(ModelSwitcher)
 	if !ok {
@@ -10246,11 +10273,23 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	}
 
 	target := strings.TrimSpace(targetInput)
+	var catalogue []ModelOption
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
-		models := switcher.AvailableModels(fetchCtx)
-		target = resolveModelSwitchTarget(target, models)
+		catalogue = switcher.AvailableModels(fetchCtx)
+		target = resolveModelSwitchTarget(target, catalogue)
+		// A name the agent does not advertise would be stored verbatim and only
+		// fail later inside the wrong CLI (typing grok-4.7 on a codex session gave
+		// "The 'grok-4.7' model is not supported when using Codex"). Reject it here
+		// when the agent has a catalogue to answer with. An agent-specific model list
+		// from the active provider counts as known, and an empty catalogue keeps the
+		// old pass-through behaviour.
+		if target != "" && len(catalogue) > 0 && !modelInCatalogue(catalogue, target) &&
+			!modelInActiveProvider(agent, target) {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelUnknown, target))
+			return
+		}
 	}
 
 	// Optional trailing reasoning arg (fork extension): `/model <model> <reasoning>`
@@ -10336,6 +10375,34 @@ func resolveModelSwitchTarget(input string, models []ModelOption) string {
 		}
 	}
 	return input
+}
+
+// modelInCatalogue reports whether target matches a catalogue entry by name or alias.
+func modelInCatalogue(models []ModelOption, target string) bool {
+	for _, m := range models {
+		if strings.EqualFold(m.Name, target) || (m.Alias != "" && strings.EqualFold(m.Alias, target)) {
+			return true
+		}
+	}
+	return false
+}
+
+// modelInActiveProvider reports whether the agent's active provider lists the
+// model itself, so a provider-supplied id is never rejected by the built-in
+// catalogue check.
+func modelInActiveProvider(agent Agent, target string) bool {
+	ps, ok := agent.(ProviderSwitcher)
+	if !ok {
+		return false
+	}
+	active := ps.GetActiveProvider()
+	if active == nil {
+		return false
+	}
+	if strings.EqualFold(active.Model, target) {
+		return true
+	}
+	return modelInCatalogue(active.Models, target)
 }
 
 func modelSwitchNeedsLookup(input string) bool {
@@ -10457,7 +10524,11 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	agent = e.sessionAgentFor(msg, agent, sessions)
+	agent, err = e.sessionAgentFor(msg, agent, sessions)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+		return
+	}
 
 	switcher, ok := agent.(ReasoningEffortSwitcher)
 	if !ok {
@@ -10574,7 +10645,11 @@ func (e *Engine) cmdMode(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	agent = e.sessionAgentFor(msg, agent, sessions)
+	agent, err = e.sessionAgentFor(msg, agent, sessions)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+		return
+	}
 
 	switcher, ok := agent.(ModeSwitcher)
 	if !ok {
@@ -11346,7 +11421,11 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	agent = e.sessionAgentFor(msg, agent, sessions)
+	agent, err = e.sessionAgentFor(msg, agent, sessions)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+		return
+	}
 
 	switcher, ok := agent.(ProviderSwitcher)
 	if !ok {

@@ -317,6 +317,7 @@ const (
 	MsgModelCardSwitched     MsgKey = "model_card_switched"
 	MsgModelCardSwitchFailed MsgKey = "model_card_switch_failed"
 	MsgModelNotSupported     MsgKey = "model_not_supported"
+	MsgModelUnknown          MsgKey = "model_unknown"
 	MsgReasoningCurrent      MsgKey = "reasoning_current"
 	MsgReasoningChanged      MsgKey = "reasoning_changed"
 	MsgReasoningChangedLive  MsgKey = "reasoning_changed_live"
@@ -2372,6 +2373,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "切換模型失敗: %v",
 		LangJapanese:           "モデルの切り替えに失敗しました: %v",
 		LangSpanish:            "Error al cambiar el modelo: %v",
+	},
+	MsgModelUnknown: {
+		LangEnglish:            "❌ `%s` is not in this agent's model list. Send `/model` to see what is available.",
+		LangChinese:            "❌ `%s` 不在当前 Agent 的模型列表中。发送 `/model` 查看可用模型。",
+		LangTraditionalChinese: "❌ `%s` 不在目前 Agent 的模型清單中。傳送 `/model` 查看可用模型。",
+		LangJapanese:           "❌ `%s` はこのエージェントのモデル一覧にありません。`/model` で確認してください。",
+		LangSpanish:            "❌ `%s` no está en la lista de modelos de este agente. Envía `/model` para ver los disponibles.",
 	},
 	MsgModelNotSupported: {
 		LangEnglish:            "This agent does not support model switching.",
