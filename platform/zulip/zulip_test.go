@@ -201,6 +201,28 @@ func TestAcknowledgeMessage_PostsConfiguredReaction(t *testing.T) {
 	}
 }
 
+// Regression: a slow realm used to time out the bounded steer reaction call and then make the
+// engine post "✅ Guidance sent to the current task." right after the reaction landed, so a
+// steering message also produced a new text message. A timed-out reaction is a slow realm, not a
+// rejection: acknowledge it without the text fallback.
+func TestAcknowledgeMessage_SlowRealmDoesNotFallBackToText(t *testing.T) {
+	restore := ackReactionTimeout
+	ackReactionTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { ackReactionTimeout = restore })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	p := newTestPlatform(t, server.URL, nil)
+	rc := replyContext{kind: "stream", stream: "tasks", topic: "demo", messageID: 1000001}
+	if !p.AcknowledgeMessage(rc, core.MessageAckSteered) {
+		t.Fatal("a reaction that timed out on a slow realm must not fall back to the text reply")
+	}
+}
+
 // Every unsupported or failing case must return false so the engine keeps its text fallback.
 func TestAcknowledgeMessage_FallsBackToText(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -277,6 +299,80 @@ func TestProcessMessage_SetsMessageIDAndInboundReaction(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("inbound ack reaction was not posted")
+	}
+}
+
+// Regression: a steering message used to be acknowledged twice — the generic
+// inbound ack_reaction (eyes) plus the steer reaction (compass). The engine's
+// steer/queue reaction claims the message inside the handler, so processMessage
+// must skip the generic ack reaction and the user sees only the steer emoji.
+func TestProcessMessage_SteerAckReplacesInboundReaction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind core.MessageAckKind
+		want string
+	}{
+		{"steered", core.MessageAckSteered, "compass"},
+		{"queued", core.MessageAckQueued, "hourglass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reactions := make(chan string, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				if strings.HasSuffix(r.URL.Path, "/reactions") {
+					select {
+					case reactions <- r.PostForm.Get("emoji_name"):
+					default:
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"result":"success"}`))
+			}))
+			defer server.Close()
+
+			p := newTestPlatform(t, server.URL, map[string]any{
+				"streams":      []any{"tasks"},
+				"ack_reaction": "eyes",
+			})
+			p.botFullName.Store("Test Bot")
+			p.handler = func(_ core.Platform, m *core.Message) {
+				// The engine acknowledges a busy-session follow-up inline, before the
+				// handler returns.
+				if !p.AcknowledgeMessage(m.ReplyCtx, tc.kind) {
+					t.Errorf("AcknowledgeMessage(%s) = false", tc.kind)
+				}
+			}
+
+			p.processMessage(context.Background(), &zulipMessage{
+				ID:               1000001,
+				SenderID:         1001,
+				SenderEmail:      "tester@example.com",
+				SenderFullName:   "Test User",
+				Content:          "@**Test Bot** steer this",
+				Type:             "stream",
+				Subject:          "demo",
+				DisplayRecipient: json.RawMessage(`"tasks"`),
+			})
+
+			select {
+			case got := <-reactions:
+				if got != tc.want {
+					t.Fatalf("first reaction = %q, want %q", got, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("steer/queue reaction %q was not posted", tc.want)
+			}
+			// The generic inbound ack must not follow: the message already carries its
+			// steer/queue reaction.
+			select {
+			case extra := <-reactions:
+				t.Fatalf("unexpected extra reaction %q; a steered message must show only %q", extra, tc.want)
+			case <-time.After(200 * time.Millisecond):
+			}
+			if _, ok := p.ackReplaced.Load(int64(1000001)); ok {
+				t.Fatal("ackReplaced mark was not consumed")
+			}
+		})
 	}
 }
 

@@ -93,6 +93,21 @@ The same change closes a message-id gap: `processMessage` now sets
 engine logged `msg_id=""` for every Zulip message) and `replyContext` carries
 that id for the ack path.
 
+Single ack reaction (2026-12-19): a steering message carried two reactions — the
+generic inbound `ack_reaction` (eyes) plus the steer reaction (compass) — because
+`processMessage` posted `ack_reaction` before the engine acknowledged the steer.
+`AcknowledgeMessage` now marks the message id it reacted to, and `processMessage`
+posts `ack_reaction` after the handler returns, skipping it when that mark is
+present, so a steered or queued message shows only its steer/queue emoji. A
+reaction request that times out on a slow realm is now treated as acknowledged
+instead of falling back to the localized "Guidance sent to the current task."
+text, which used to appear right after the reaction had already landed; a hard
+rejection (invalid emoji name, missing message id, HTTP error) still falls back
+to the text. Trade-off: the inbound `ack_reaction` now follows the synchronous part of the
+handler, so a blocking command (e.g. a `!` shell pass) shows it after its own output instead of
+before. Tests: `TestProcessMessage_SteerAckReplacesInboundReaction` and
+`TestAcknowledgeMessage_SlowRealmDoesNotFallBackToText`.
+
 Operational precondition (Zulip-side, not code): the bot only receives events
 for streams it is **subscribed** to, and it cannot self-subscribe to a private
 channel (`Unable to access channel`); a realm admin must add it. While it was
