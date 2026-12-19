@@ -108,15 +108,28 @@ handler, so a blocking command (e.g. a `!` shell pass) shows it after its own ou
 before. Tests: `TestProcessMessage_SteerAckReplacesInboundReaction` and
 `TestAcknowledgeMessage_SlowRealmDoesNotFallBackToText`.
 
-Poll-stall watchdog (2026-12-19): a `/events` poll loop that stops making progress
-without returning an error never armed the error-only `DownWatch`, leaving the bot
-`running` but deaf until a manual restart. `pollLoop` now records a beat after
-every completed round-trip (and on queue registration) and flags message handling;
-a watchdog goroutine marks the platform down when the beat is stale and no handler
-is running, reusing the same exit-75 self-heal. Fresh progress never arms it, a
-busy handler keeps the beat fresh (so a long `!` shell pass neither arms nor leaves
-a stale beat), and a handler blocked indefinitely is deliberately not covered. Test:
-`TestPollStallWatchMarksDownOnlyWhenPollIsStalled`.
+Zulip inbound recovery is **in-process** (2026-12-19; replaces the exit-75
+poll-stall watchdog from PR #46). A `/events` long-poll can stall or a queue can
+be rejected; recovering by exiting the process (exit 75 → supervisor restart)
+killed hours-long agent turns that still needed steering messages. `pollLoop` now
+records a beat after every completed round-trip and flags message handling; when
+the beat goes stale while no handler is running, the watchdog **aborts the
+in-flight request** (per-attempt cancel) instead of marking the platform down, and
+the loop re-registers the queue and keeps running — the engine and any running
+turn are untouched. A rejected queue (`BAD_EVENT_QUEUE_ID`) or a watchdog-aborted
+request drops the queue and re-registers; a plain timeout keeps the queue, which
+still holds events queued while the request was in flight. Because a fresh queue
+starts at "now", `catchUpMessages` replays what arrived in the gap: it fetches
+messages newer than the last handled message id from the REST messages API
+(`stream:` narrow) for each allowed subscribed stream, merges them in global id
+order (ids interleave across streams) and feeds them through the normal handler
+path, with `lastMessageID` skipping duplicates against live events. Fresh progress and a busy handler never abort
+anything; a handler blocked indefinitely is deliberately not covered. The Zulip inbound `DownWatch`/exit-75 path is gone (startup `/users/me` failure
+still exits for the supervisor). `pollStallAfter` is 110 s (between the 90 s server
+long-poll and the 120 s client timeout) so the abort fires before the client timeout.
+Catch-up needs a handled message as its anchor: before the first message is handled
+there is nothing to replay from. Tests: `TestPollStallWatchAbortsStalledRequestInProcess`,
+`TestCatchUpMessagesReplaysMissedMessages`.
 
 Operational precondition (Zulip-side, not code): the bot only receives events
 for streams it is **subscribed** to, and it cannot self-subscribe to a private
@@ -437,6 +450,10 @@ notice. `core.DownWatch` now tracks each platform's connectivity, and after
   `TestPlatformDownExitAfterIsProportional`, `TestExitPlatformDownUsesFailureStatus`.
 - Branch commit: `157e9dcb` (plus the review follow-up commit) on `fix/platform-down-self-heal`.
 - Merge record: [PR #29](https://github.com/utensil/cc-connect/pull/29).
+- Superseded for Zulip inbound (2026-12-19, PR #47): the Zulip `/events` and `/register` feed
+  into `core.DownWatch` was removed in favour of in-process poll recovery plus message catch-up
+  (see the Zulip section), because the exit-75 restart kills hours-long agent turns. `core.DownWatch`
+  still serves Discord, and the Zulip `Start` `/users/me` exit remains.
 
 ### Unicode-aware command parsing
 
