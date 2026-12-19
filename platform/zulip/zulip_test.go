@@ -578,3 +578,53 @@ func TestStreamingCard_SkipsIdenticalBodies(t *testing.T) {
 		t.Fatalf("identical finalize bodies produced %d PATCH, want 0", got)
 	}
 }
+
+// Regression: a poll loop can stop completing /events round-trips without returning an error
+// (for example a dial stuck in the resolver after a proxy flap). Before this watchdog the loop
+// stayed silent, the error-only DownWatch never armed, and the process sat "running" while deaf
+// to Zulip for as long as it was left. A stalled loop must now mark the platform down so the
+// existing exit-75 budget restarts it; fresh progress and handler work must not.
+func TestPollStallWatchMarksDownOnlyWhenPollIsStalled(t *testing.T) {
+	restoreCheck, restoreAfter := pollStallCheckInterval, pollStallAfter
+	pollStallCheckInterval = 5 * time.Millisecond
+	pollStallAfter = 200 * time.Millisecond
+	t.Cleanup(func() {
+		pollStallCheckInterval, pollStallAfter = restoreCheck, restoreAfter
+	})
+
+	p := newTestPlatform(t, "http://127.0.0.1:1", nil)
+	p.inboundWatch = core.NewWatch("zulip", time.Hour, func(time.Duration) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Fresh progress: the watchdog must stay quiet.
+	p.pollBeat.Store(time.Now().UnixNano())
+	go p.pollStallWatch(ctx)
+	time.Sleep(50 * time.Millisecond)
+	if down := p.inboundWatch.Down(); down > 0 {
+		t.Fatalf("fresh poll progress marked the platform down (%v)", down)
+	}
+
+	// Stale beat while a handler runs: handled messages are not a poll stall, and the busy
+	// tick refreshes the beat so clearing the flag does not arm an outage instantly.
+	p.pollHandling.Store(true)
+	p.pollBeat.Store(time.Now().Add(-time.Minute).UnixNano())
+	time.Sleep(50 * time.Millisecond)
+	if down := p.inboundWatch.Down(); down > 0 {
+		t.Fatalf("busy handler marked the platform down (%v)", down)
+	}
+	p.pollHandling.Store(false)
+	time.Sleep(50 * time.Millisecond)
+	if down := p.inboundWatch.Down(); down > 0 {
+		t.Fatalf("beat was not refreshed while the handler held the loop (%v)", down)
+	}
+
+	// No handler and no more progress: the poll stalled; the watchdog must mark the platform down.
+	deadline := time.Now().Add(2 * time.Second)
+	for p.inboundWatch.Down() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if down := p.inboundWatch.Down(); down == 0 {
+		t.Fatal("stalled poll loop did not mark the platform down")
+	}
+}

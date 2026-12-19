@@ -83,7 +83,21 @@ type Platform struct {
 	// inboundWatch turns "Zulip inbound has been unreachable for too long" into a supervisor
 	// restart; the long-poll retries forever and a dead path never heals by itself.
 	inboundWatch *core.DownWatch
+	// pollBeat is the unix-nano time of the last completed /events round-trip (or queue
+	// registration) and pollHandling is true while the loop is inside message handling. The
+	// stall watchdog reads both: a poll loop that stops making progress without returning an
+	// error never arms the error-only DownWatch, so the bot stays "running" but deaf.
+	pollBeat     atomic.Int64
+	pollHandling atomic.Bool
 }
+
+// Poll-stall watchdog bounds: a healthy long-poll returns at least every ~90 s (the
+// server-side queue timeout set in registerQueue), so a loop that has not completed a
+// round-trip for this long is wedged even though no error was logged.
+var (
+	pollStallCheckInterval = 30 * time.Second
+	pollStallAfter         = 3 * time.Minute
+)
 
 func New(opts map[string]any) (core.Platform, error) {
 	baseURL, _ := opts["url"].(string)
@@ -590,8 +604,47 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.botFullName.Store(fullName)
 	slog.Info("zulip: connected", "bot", fullName, "email", email, "user_id", userID)
 
+	p.pollBeat.Store(time.Now().UnixNano())
 	go p.pollLoop(ctx)
+	go p.pollStallWatch(ctx)
 	return nil
+}
+
+// pollStallWatch marks the platform down when the poll loop stops completing round-trips
+// without returning an error. The error-only DownWatch would never fire in that case: the
+// process stays alive and silent while Zulip inbound is deaf. Marking down reuses the same
+// exit-75 budget, so the supervisor restarts the process with fresh connections.
+func (p *Platform) pollStallWatch(ctx context.Context) {
+	ticker := time.NewTicker(pollStallCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			last := p.pollBeat.Load()
+			if last == 0 {
+				continue
+			}
+			if p.pollHandling.Load() {
+				// A handler holding the poll loop is not a poll stall: keep the beat fresh so
+				// the first tick after it returns does not arm a transient outage.
+				p.pollBeat.Store(now.UnixNano())
+				continue
+			}
+			idle := now.Sub(time.Unix(0, last))
+			if idle <= pollStallAfter {
+				continue
+			}
+			watch := p.inboundWatch
+			if watch == nil || watch.Down() > 0 {
+				continue
+			}
+			slog.Error("zulip: /events poll stalled; marking platform unreachable",
+				"stalled_for", idle.Round(time.Second))
+			watch.MarkDown()
+		}
+	}
 }
 
 func (p *Platform) pollLoop(ctx context.Context) {
@@ -642,6 +695,7 @@ func (p *Platform) pollLoop(ctx context.Context) {
 			queueID = id
 			lastEventID = lastID
 			backoff = time.Second
+			p.pollBeat.Store(time.Now().UnixNano())
 			slog.Info("zulip: event queue registered", "queue_id", queueID)
 		}
 
@@ -674,8 +728,10 @@ func (p *Platform) pollLoop(ctx context.Context) {
 		}
 		backoff = time.Second
 		consecutiveEventsFailures = 0
+		p.pollBeat.Store(time.Now().UnixNano())
 		eventsDown.Up()
 
+		p.pollHandling.Store(true)
 		for _, ev := range events {
 			if ev.ID > lastEventID {
 				lastEventID = ev.ID
@@ -685,6 +741,7 @@ func (p *Platform) pollLoop(ctx context.Context) {
 			}
 			p.processMessage(ctx, ev.Message)
 		}
+		p.pollHandling.Store(false)
 	}
 }
 

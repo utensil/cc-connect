@@ -108,6 +108,16 @@ handler, so a blocking command (e.g. a `!` shell pass) shows it after its own ou
 before. Tests: `TestProcessMessage_SteerAckReplacesInboundReaction` and
 `TestAcknowledgeMessage_SlowRealmDoesNotFallBackToText`.
 
+Poll-stall watchdog (2026-12-19): a `/events` poll loop that stops making progress
+without returning an error never armed the error-only `DownWatch`, leaving the bot
+`running` but deaf until a manual restart. `pollLoop` now records a beat after
+every completed round-trip (and on queue registration) and flags message handling;
+a watchdog goroutine marks the platform down when the beat is stale and no handler
+is running, reusing the same exit-75 self-heal. Fresh progress never arms it, a
+busy handler keeps the beat fresh (so a long `!` shell pass neither arms nor leaves
+a stale beat), and a handler blocked indefinitely is deliberately not covered. Test:
+`TestPollStallWatchMarksDownOnlyWhenPollIsStalled`.
+
 Operational precondition (Zulip-side, not code): the bot only receives events
 for streams it is **subscribed** to, and it cannot self-subscribe to a private
 channel (`Unable to access channel`); a realm admin must add it. While it was
