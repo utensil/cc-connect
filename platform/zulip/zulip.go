@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,23 +81,30 @@ type Platform struct {
 	botEmail    atomic.Value // string
 	botFullName atomic.Value // string
 
-	// inboundWatch turns "Zulip inbound has been unreachable for too long" into a supervisor
-	// restart; the long-poll retries forever and a dead path never heals by itself.
-	inboundWatch *core.DownWatch
 	// pollBeat is the unix-nano time of the last completed /events round-trip (or queue
 	// registration) and pollHandling is true while the loop is inside message handling. The
-	// stall watchdog reads both: a poll loop that stops making progress without returning an
-	// error never arms the error-only DownWatch, so the bot stays "running" but deaf.
+	// stall watchdog reads both: a poll request that stops making progress without returning
+	// an error would otherwise leave the bot "running" but deaf.
 	pollBeat     atomic.Int64
 	pollHandling atomic.Bool
+	// pollAttemptCancel cancels the /events request currently in flight, so the stall
+	// watchdog can abort a wedged long-poll in-process (the loop then reconnects and catches
+	// up missed messages without restarting the process, which would kill running turns).
+	pollAttemptMu     sync.Mutex
+	pollAttemptCancel context.CancelFunc
+	// lastMessageID is the highest Zulip message id dispatched to the handler. After a queue
+	// is re-registered, messages newer than this are fetched from the messages API so a
+	// steering message sent while the queue was broken is not lost.
+	lastMessageID atomic.Int64
 }
 
 // Poll-stall watchdog bounds: a healthy long-poll returns at least every ~90 s (the
-// server-side queue timeout set in registerQueue), so a loop that has not completed a
-// round-trip for this long is wedged even though no error was logged.
+// server-side queue timeout set in registerQueue). pollStallAfter sits between that and the
+// 120 s HTTP client timeout, so a wedged request is aborted by the watchdog before the client
+// timeout would drop it (and the loop then reconnects at once instead of backing off).
 var (
 	pollStallCheckInterval = 30 * time.Second
-	pollStallAfter         = 3 * time.Minute
+	pollStallAfter         = 110 * time.Second
 )
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -586,9 +594,6 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.handler = handler
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	p.inboundWatch = core.NewWatch("zulip", core.PlatformDownExitAfter, func(down time.Duration) {
-		core.ExitPlatformDown("zulip", "/events unreachable", down)
-	})
 
 	userID, email, fullName, err := p.fetchMe(ctx)
 	if err != nil {
@@ -610,10 +615,11 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	return nil
 }
 
-// pollStallWatch marks the platform down when the poll loop stops completing round-trips
-// without returning an error. The error-only DownWatch would never fire in that case: the
-// process stays alive and silent while Zulip inbound is deaf. Marking down reuses the same
-// exit-75 budget, so the supervisor restarts the process with fresh connections.
+// pollStallWatch aborts a /events request that stops making progress without returning an
+// error. Recovery is in-process: cancelling the request makes getEvents return, and the loop
+// re-registers the queue and catches up messages missed in the gap (catchUpMessages). The
+// engine and any long-running agent turns keep running: exiting the process here (the
+// supervisor-restart path) would kill hours-long turns that still need steering messages.
 func (p *Platform) pollStallWatch(ctx context.Context) {
 	ticker := time.NewTicker(pollStallCheckInterval)
 	defer ticker.Stop()
@@ -628,7 +634,7 @@ func (p *Platform) pollStallWatch(ctx context.Context) {
 			}
 			if p.pollHandling.Load() {
 				// A handler holding the poll loop is not a poll stall: keep the beat fresh so
-				// the first tick after it returns does not arm a transient outage.
+				// the first tick after it returns does not abort a healthy retry.
 				p.pollBeat.Store(now.UnixNano())
 				continue
 			}
@@ -636,15 +642,36 @@ func (p *Platform) pollStallWatch(ctx context.Context) {
 			if idle <= pollStallAfter {
 				continue
 			}
-			watch := p.inboundWatch
-			if watch == nil || watch.Down() > 0 {
-				continue
+			if p.abortPollAttempt() {
+				slog.Warn("zulip: /events poll stalled; aborting the request to reconnect in-process",
+					"stalled_for", idle.Round(time.Second))
+				p.pollBeat.Store(now.UnixNano())
 			}
-			slog.Error("zulip: /events poll stalled; marking platform unreachable",
-				"stalled_for", idle.Round(time.Second))
-			watch.MarkDown()
 		}
 	}
+}
+
+func (p *Platform) setPollAttemptCancel(cancel context.CancelFunc) {
+	p.pollAttemptMu.Lock()
+	p.pollAttemptCancel = cancel
+	p.pollAttemptMu.Unlock()
+}
+
+func (p *Platform) clearPollAttemptCancel() {
+	p.pollAttemptMu.Lock()
+	p.pollAttemptCancel = nil
+	p.pollAttemptMu.Unlock()
+}
+
+func (p *Platform) abortPollAttempt() bool {
+	p.pollAttemptMu.Lock()
+	cancel := p.pollAttemptCancel
+	p.pollAttemptMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
 }
 
 func (p *Platform) pollLoop(ctx context.Context) {
@@ -652,10 +679,7 @@ func (p *Platform) pollLoop(ctx context.Context) {
 	var lastEventID int64 = -1
 	backoff := time.Second
 	consecutiveEventsFailures := 0
-	// Self-heal: the long-poll retries forever, so a dead path leaves the bot "running" but deaf.
-	// Report connectivity to the platform watchdog and let it exit for a supervisor restart once the
-	// budget is spent.
-	eventsDown := p.inboundWatch
+	catchUpNeeded := false
 	const maxBackoff = 60 * time.Second
 	// After this many consecutive /events failures the platform is deaf to Zulip inbound, which
 	// used to stay silent in the log; surface it once at ERROR so it cannot go unnoticed.
@@ -684,9 +708,6 @@ func (p *Platform) pollLoop(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				// A dead path can fail here instead of on /events (for example right after a queue
-				// was rejected), so this branch must arm the watchdog too. MarkDown is idempotent.
-				eventsDown.MarkDown()
 				slog.Warn("zulip: /register failed", "error", err, "backoff", backoff)
 				sleepCtx(ctx, backoff)
 				backoff = min(backoff*2, maxBackoff)
@@ -697,21 +718,34 @@ func (p *Platform) pollLoop(ctx context.Context) {
 			backoff = time.Second
 			p.pollBeat.Store(time.Now().UnixNano())
 			slog.Info("zulip: event queue registered", "queue_id", queueID)
+			if catchUpNeeded {
+				p.catchUpMessages(ctx)
+				catchUpNeeded = false
+			}
 		}
 
-		events, err := p.getEvents(ctx, queueID, lastEventID)
+		p.pollBeat.Store(time.Now().UnixNano())
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		p.setPollAttemptCancel(cancelAttempt)
+		events, err := p.getEvents(attemptCtx, queueID, lastEventID)
+		p.clearPollAttemptCancel()
+		cancelAttempt()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			// The event queue can expire (or be rejected); drop it and register a fresh one.
-			if isQueueGone(err) {
-				// A rejected queue is a server answer: the path is fine, so this is not an outage.
-				eventsDown.Up()
-				slog.Warn("zulip: event queue rejected, re-registering", "error", err)
+			if isQueueGone(err) || errors.Is(err, context.Canceled) {
+				// The queue is gone (or the stall watchdog aborted a wedged request): drop it,
+				// register a fresh one and catch up the messages that arrived in the gap. Only
+				// this path drops the queue — a plain timeout keeps the queue, which still
+				// holds the events queued while the request was in flight.
 				queueID = ""
-				// Settle briefly so a realm that keeps rejecting queues cannot drive a tight
-				// register/reject cycle.
+				catchUpNeeded = true
+				if errors.Is(err, context.Canceled) {
+					slog.Warn("zulip: /events request aborted; reconnecting")
+					continue
+				}
+				slog.Warn("zulip: event queue rejected, re-registering", "error", err)
 				sleepCtx(ctx, time.Second)
 				continue
 			}
@@ -720,7 +754,6 @@ func (p *Platform) pollLoop(ctx context.Context) {
 				slog.Error("zulip: /events failing repeatedly — Zulip inbound is deaf until it recovers",
 					"error", err, "consecutive_failures", consecutiveEventsFailures, "backoff", backoff)
 			}
-			eventsDown.MarkDown()
 			slog.Warn("zulip: /events failed", "error", err, "backoff", backoff)
 			sleepCtx(ctx, backoff)
 			backoff = min(backoff*2, maxBackoff)
@@ -729,7 +762,6 @@ func (p *Platform) pollLoop(ctx context.Context) {
 		backoff = time.Second
 		consecutiveEventsFailures = 0
 		p.pollBeat.Store(time.Now().UnixNano())
-		eventsDown.Up()
 
 		p.pollHandling.Store(true)
 		for _, ev := range events {
@@ -739,10 +771,112 @@ func (p *Platform) pollLoop(ctx context.Context) {
 			if ev.Type != "message" || ev.Message == nil {
 				continue
 			}
+			if id := ev.Message.ID; id > 0 {
+				if id <= p.lastMessageID.Load() {
+					continue // already replayed by catch-up
+				}
+				p.lastMessageID.Store(id)
+			}
 			p.processMessage(ctx, ev.Message)
 		}
 		p.pollHandling.Store(false)
 	}
+}
+
+// catchUpMessages replays messages that arrived while the event queue was broken. A
+// re-registered queue starts at "now", so a steering message sent during the gap would
+// otherwise be lost; fetch everything after the last dispatched message id in the streams
+// the bot may receive from and feed it through the normal handler path.
+func (p *Platform) catchUpMessages(ctx context.Context) {
+	anchor := p.lastMessageID.Load()
+	if anchor <= 0 {
+		return // nothing handled yet: there is no gap to fill
+	}
+	var subs struct {
+		Subscriptions []struct {
+			Name string `json:"name"`
+		} `json:"subscriptions"`
+	}
+	if err := p.apiCall(ctx, http.MethodGet, "/users/me/subscriptions", nil, &subs); err != nil {
+		slog.Warn("zulip: catch-up subscriptions failed", "error", err)
+		return
+	}
+	// Zulip message ids are realm-wide, so messages from different streams interleave.
+	// Collect every allowed stream first and dispatch in global id order: dispatching stream
+	// by stream would let a later stream's lower ids look "already handled".
+	var missed []zulipMessage
+	seen := make(map[int64]struct{})
+	for _, sub := range subs.Subscriptions {
+		if sub.Name == "" || !p.streamAllowed(sub.Name) {
+			continue
+		}
+		for _, m := range p.fetchStreamMessages(ctx, sub.Name, anchor) {
+			if m.ID <= anchor {
+				continue
+			}
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			missed = append(missed, m)
+		}
+	}
+	sort.Slice(missed, func(i, j int) bool { return missed[i].ID < missed[j].ID })
+	p.pollHandling.Store(true)
+	for i := range missed {
+		m := missed[i]
+		if m.ID <= p.lastMessageID.Load() {
+			continue
+		}
+		p.lastMessageID.Store(m.ID)
+		p.processMessage(ctx, &m)
+	}
+	p.pollHandling.Store(false)
+}
+
+// fetchStreamMessages pages through one stream's messages newer than anchor, oldest first.
+func (p *Platform) fetchStreamMessages(ctx context.Context, stream string, anchor int64) []zulipMessage {
+	// `stream:` is the legacy operator accepted by every Zulip version (`channel:` needs 9.0+).
+	narrow, err := json.Marshal([]map[string]string{{"operator": "stream", "operand": stream}})
+	if err != nil {
+		return nil
+	}
+	const pageSize = 200
+	const maxPages = 10
+	var out []zulipMessage
+	for page := 0; page < maxPages; page++ {
+		q := url.Values{}
+		q.Set("anchor", strconv.FormatInt(anchor, 10))
+		q.Set("num_after", strconv.Itoa(pageSize))
+		q.Set("apply_markdown", "false")
+		q.Set("narrow", string(narrow))
+		var r struct {
+			Messages []zulipMessage `json:"messages"`
+		}
+		if err := p.apiCall(ctx, http.MethodGet, "/messages?"+q.Encode(), nil, &r); err != nil {
+			slog.Warn("zulip: catch-up fetch failed", "stream", stream, "error", err)
+			return out
+		}
+		if len(r.Messages) == 0 {
+			break
+		}
+		advanced := false
+		for i := range r.Messages {
+			m := r.Messages[i]
+			if m.ID <= anchor {
+				continue
+			}
+			anchor = m.ID
+			advanced = true
+			quoted, _ := json.Marshal(stream)
+			m.DisplayRecipient = quoted
+			out = append(out, m)
+		}
+		if !advanced || len(r.Messages) < pageSize {
+			break
+		}
+	}
+	return out
 }
 
 func (p *Platform) processMessage(ctx context.Context, m *zulipMessage) {
@@ -1158,10 +1292,6 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 // ── Stop ─────────────────────────────────────────────────────────────────────
 
 func (p *Platform) Stop() error {
-	if p.inboundWatch != nil {
-		// A deliberate stop must not arm an exit that restarts a job we are stopping.
-		p.inboundWatch.Up()
-	}
 	if p.cancel != nil {
 		p.cancel()
 	}

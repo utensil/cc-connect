@@ -579,12 +579,11 @@ func TestStreamingCard_SkipsIdenticalBodies(t *testing.T) {
 	}
 }
 
-// Regression: a poll loop can stop completing /events round-trips without returning an error
-// (for example a dial stuck in the resolver after a proxy flap). Before this watchdog the loop
-// stayed silent, the error-only DownWatch never armed, and the process sat "running" while deaf
-// to Zulip for as long as it was left. A stalled loop must now mark the platform down so the
-// existing exit-75 budget restarts it; fresh progress and handler work must not.
-func TestPollStallWatchMarksDownOnlyWhenPollIsStalled(t *testing.T) {
+// Regression: a poll loop can stop completing /events round-trips without returning an
+// error. Recovery must be in-process — abort the wedged request so the loop reconnects and
+// catches up — never a process exit that kills hours-long agent turns. Fresh progress and a
+// busy handler must not abort anything.
+func TestPollStallWatchAbortsStalledRequestInProcess(t *testing.T) {
 	restoreCheck, restoreAfter := pollStallCheckInterval, pollStallAfter
 	pollStallCheckInterval = 5 * time.Millisecond
 	pollStallAfter = 200 * time.Millisecond
@@ -593,38 +592,140 @@ func TestPollStallWatchMarksDownOnlyWhenPollIsStalled(t *testing.T) {
 	})
 
 	p := newTestPlatform(t, "http://127.0.0.1:1", nil)
-	p.inboundWatch = core.NewWatch("zulip", time.Hour, func(time.Duration) {})
+	aborted := make(chan struct{})
+	var abortOnce sync.Once
+	p.setPollAttemptCancel(func() {
+		abortOnce.Do(func() {
+			p.clearPollAttemptCancel()
+			close(aborted)
+		})
+	})
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.pollStallWatch(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 
-	// Fresh progress: the watchdog must stay quiet.
+	// Fresh progress: the watchdog must not touch the in-flight request.
 	p.pollBeat.Store(time.Now().UnixNano())
-	go p.pollStallWatch(ctx)
 	time.Sleep(50 * time.Millisecond)
-	if down := p.inboundWatch.Down(); down > 0 {
-		t.Fatalf("fresh poll progress marked the platform down (%v)", down)
+	select {
+	case <-aborted:
+		t.Fatal("aborted a fresh poll attempt")
+	default:
 	}
 
 	// Stale beat while a handler runs: handled messages are not a poll stall, and the busy
-	// tick refreshes the beat so clearing the flag does not arm an outage instantly.
+	// tick refreshes the beat so clearing the flag does not abort instantly.
 	p.pollHandling.Store(true)
 	p.pollBeat.Store(time.Now().Add(-time.Minute).UnixNano())
 	time.Sleep(50 * time.Millisecond)
-	if down := p.inboundWatch.Down(); down > 0 {
-		t.Fatalf("busy handler marked the platform down (%v)", down)
+	select {
+	case <-aborted:
+		t.Fatal("aborted while a handler held the poll loop")
+	default:
 	}
 	p.pollHandling.Store(false)
 	time.Sleep(50 * time.Millisecond)
-	if down := p.inboundWatch.Down(); down > 0 {
-		t.Fatalf("beat was not refreshed while the handler held the loop (%v)", down)
+	select {
+	case <-aborted:
+		t.Fatal("beat was not refreshed while the handler held the loop")
+	default:
 	}
 
-	// No handler and no more progress: the poll stalled; the watchdog must mark the platform down.
-	deadline := time.Now().Add(2 * time.Second)
-	for p.inboundWatch.Down() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	// Idle with a stale beat: the watchdog aborts the in-flight request so the loop can
+	// reconnect in-process.
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled poll request was not aborted")
 	}
-	if down := p.inboundWatch.Down(); down == 0 {
-		t.Fatal("stalled poll loop did not mark the platform down")
+}
+
+// Regression: a re-registered event queue starts at "now", so messages sent while the queue
+// was broken used to be lost silently. catchUpMessages must replay everything after
+// lastMessageID in the allowed streams in global id order (ids interleave across streams),
+// and a second pass must not duplicate anything.
+func TestCatchUpMessagesReplaysMissedMessages(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	now := time.Now().Unix()
+	page := func(stream string, ids ...int64) string {
+		var b strings.Builder
+		b.WriteString(`{"result":"success","messages":[`)
+		for i, id := range ids {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `{"id":%d,"sender_id":1001,"sender_email":"tester@example.com","sender_full_name":"Test User","content":"@**Test Bot** %s %d","timestamp":%d,"type":"stream","subject":"demo","display_recipient":%q}`,
+				id, stream, id, now, stream)
+		}
+		b.WriteString(`]}`)
+		return b.String()
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/v1/users/me/subscriptions"):
+			_, _ = w.Write([]byte(`{"result":"success","subscriptions":[{"name":"tasks"},{"name":"other"},{"name":"ignored"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v1/messages"):
+			mu.Lock()
+			queries = append(queries, r.URL.RawQuery)
+			mu.Unlock()
+			switch {
+			case strings.Contains(r.URL.RawQuery, "tasks"):
+				_, _ = w.Write([]byte(page("tasks", 103, 105)))
+			case strings.Contains(r.URL.RawQuery, "other"):
+				_, _ = w.Write([]byte(page("other", 102, 104)))
+			default:
+				_, _ = w.Write([]byte(`{"result":"success","messages":[]}`))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"result":"success"}`))
+		}
+	}))
+	defer server.Close()
+
+	p := newTestPlatform(t, server.URL, map[string]any{"streams": []any{"tasks", "other"}})
+	p.botFullName.Store("Test Bot")
+	var handled []string
+	p.handler = func(_ core.Platform, m *core.Message) {
+		handled = append(handled, m.Content)
+	}
+	p.lastMessageID.Store(101)
+
+	p.catchUpMessages(context.Background())
+	want := []string{"other 102", "tasks 103", "other 104", "tasks 105"}
+	if strings.Join(handled, ",") != strings.Join(want, ",") {
+		t.Fatalf("catch-up handled %q, want %q", handled, want)
+	}
+	if got := p.lastMessageID.Load(); got != 105 {
+		t.Fatalf("lastMessageID = %d, want 105", got)
+	}
+	mu.Lock()
+	gotQueries := append([]string(nil), queries...)
+	mu.Unlock()
+	if len(gotQueries) != 2 {
+		t.Fatalf("fetched %d streams, want the two allowed ones: %q", len(gotQueries), gotQueries)
+	}
+	for _, q := range gotQueries {
+		if !strings.Contains(q, "anchor=101") {
+			t.Fatalf("catch-up query %q lacks anchor=101", q)
+		}
+		if !strings.Contains(q, "operator%22%3A%22stream") {
+			t.Fatalf("catch-up query %q does not use the stream narrow operator", q)
+		}
+	}
+
+	// A second pass (server still returns the same pages) must not replay anything.
+	p.catchUpMessages(context.Background())
+	if len(handled) != 4 {
+		t.Fatalf("second catch-up replayed messages: %q", handled)
 	}
 }
