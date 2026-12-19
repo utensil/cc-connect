@@ -66,7 +66,11 @@ type Platform struct {
 	steerAckEmoji   string // emoji name for MessageAckSteered
 	queueAckEmoji   string // emoji name for MessageAckQueued
 	threadIsolation bool
-	http            *http.Client
+	// ackReplaced holds inbound message ids that already got their steer/queue reaction from
+	// AcknowledgeMessage. processMessage consumes the mark and skips the generic ack_reaction,
+	// so a steering message shows only the steer emoji instead of eyes + compass.
+	ackReplaced sync.Map
+	http        *http.Client
 
 	handler core.MessageHandler
 	cancel  context.CancelFunc
@@ -422,6 +426,11 @@ func (p *Platform) addReaction(ctx context.Context, id int64, emojiName string) 
 	return p.apiCall(ctx, http.MethodPost, "/messages/"+strconv.FormatInt(id, 10)+"/reactions", body, nil)
 }
 
+// ackReactionTimeout bounds the inline reaction request that acknowledges a steered or queued
+// message. The engine waits for it before the turn proceeds, so it stays short; a timeout is
+// treated as a slow realm (the request is on the wire), not as a rejected emoji.
+var ackReactionTimeout = 2 * time.Second
+
 // AcknowledgeMessage implements core.MessageAcknowledger. With ack_style="reaction" the
 // engine's routine steer/queue acknowledgement is delivered as a reaction on the user's
 // message instead of a localized text reply, matching the Discord platform's behaviour.
@@ -460,13 +469,21 @@ func (p *Platform) AcknowledgeMessage(replyCtx any, kind core.MessageAckKind) bo
 		return false
 	}
 	// The engine calls this inline while accepting the user's message, before the turn starts,
-	// so the wait is bounded tightly: a slow realm delays the turn by at most 2s, after which
-	// the engine falls back to its localized text acknowledgement.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// so the wait is bounded tightly: a slow realm delays the turn by at most ackReactionTimeout.
+	ctx, cancel := context.WithTimeout(context.Background(), ackReactionTimeout)
 	defer cancel()
 	if err := p.addReaction(ctx, rc.messageID, emoji); err != nil {
-		slog.Debug("zulip: ack reaction failed", "kind", string(kind), "emoji", emoji, "error", err)
-		return false
+		if !errors.Is(err, context.DeadlineExceeded) {
+			slog.Debug("zulip: ack reaction failed", "kind", string(kind), "emoji", emoji, "error", err)
+			return false
+		}
+		// The realm was slow rather than the emoji rejected: the request is already on the wire
+		// and the reaction usually lands a moment later. Report the message as acknowledged so
+		// the engine does not post a redundant text fallback right after the emoji appears.
+		slog.Info("zulip: ack reaction timed out; treating as acknowledged", "kind", string(kind), "emoji", emoji)
+	}
+	if p.ackReaction != "" {
+		p.ackReplaced.Store(rc.messageID, struct{}{})
 	}
 	return true
 }
@@ -720,17 +737,6 @@ func (p *Platform) processMessage(ctx context.Context, m *zulipMessage) {
 		}
 	}
 
-	// Ack reaction (best-effort — never blocks the turn).
-	if p.ackReaction != "" {
-		go func(id int64) {
-			bctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := p.addReaction(bctx, id, p.ackReaction); err != nil {
-				slog.Debug("zulip: ack reaction failed", "error", err)
-			}
-		}(m.ID)
-	}
-
 	sessionKey := p.buildSessionKey(isStream, streamName, topic, senderEmail, m.SenderID)
 	rctx := replyContext{}
 	if isStream {
@@ -755,6 +761,21 @@ func (p *Platform) processMessage(ctx context.Context, m *zulipMessage) {
 		"session", sessionKey, "sender", senderEmail, "type", m.Type)
 
 	p.handler(p, coreMsg)
+
+	// Ack reaction (best-effort — never blocks the turn). Added after the handler returns so the
+	// engine can claim the message with its steer/queue reaction (compass/hourglass) first; a
+	// steered or queued message must not also carry the generic inbound ack emoji.
+	if p.ackReaction != "" {
+		if _, replaced := p.ackReplaced.LoadAndDelete(m.ID); !replaced {
+			go func(id int64) {
+				bctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := p.addReaction(bctx, id, p.ackReaction); err != nil {
+					slog.Debug("zulip: ack reaction failed", "error", err)
+				}
+			}(m.ID)
+		}
+	}
 }
 
 func (p *Platform) buildSessionKey(isStream bool, stream, topic, senderEmail string, senderID int64) string {
