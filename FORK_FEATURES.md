@@ -108,22 +108,6 @@ handler, so a blocking command (e.g. a `!` shell pass) shows it after its own ou
 before. Tests: `TestProcessMessage_SteerAckReplacesInboundReaction` and
 `TestAcknowledgeMessage_SlowRealmDoesNotFallBackToText`.
 
-Streaming card continues in a new message after a steer (2026-12-21): a turn's
-streaming card used to keep editing one message for the whole turn. When a
-steering message was injected mid-turn, every later edit landed on the card
-above the steering message(s) and their acknowledgements, so reading the
-progress meant scrolling back up. `processInteractiveEvents` now checks a
-`streamSplitPending` flag set by `sendSteer` before processing the next card
-event (or the final result): it finalizes the current card with what it has
-accumulated and calls `CreateStreamingCard` again, so the continuation starts a
-fresh message below the steering messages and accumulates only post-steer
-thinking/tools/answer. A tool result already in flight still updates the old
-card. At `EventResult`, a split card finalizes with its own segment's streamed
-answer instead of replaying the full turn response. No platform API changes:
-any `StreamingCardPlatform` gets this behavior; cards that lazily post on first
-update (e.g. Zulip) don't post an empty continuation. Test:
-`TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer`.
-
 Zulip inbound recovery is **in-process** (2026-12-19; replaces the exit-75
 poll-stall watchdog from PR #46). A `/events` long-poll can stall or a queue can
 be rejected; recovering by exiting the process (exit 75 → supervisor restart)
@@ -185,6 +169,29 @@ FIFO queue; explicit `/steer` remains available and reports its failure.
 
 - Fork merge commit: [c0c76ab7](https://github.com/utensil/cc-connect/commit/c0c76ab7).
 - Merge record: [PR #1](https://github.com/utensil/cc-connect/pull/1).
+
+### Streaming card continues in a new message after steering
+
+A turn's streaming card used to keep editing one message for the whole turn.
+When a steering message was injected mid-turn, every later edit landed on the
+card above the steering message(s) and their acknowledgements, so reading the
+progress meant scrolling back up. `sendSteer` now sets
+`interactiveState.streamSplitPending` after `Steer()` succeeds; before
+processing the next streaming-card event (thinking/tool use/text) or the final
+result, `processInteractiveEvents` finalizes the current card with what it has
+accumulated and starts a fresh continuation card for post-steer content. This is
+core behavior with no platform API change: Zulip, Slack and DingTalk cards all
+split. The continuation uses a deferred card wrapper that only calls
+`CreateStreamingCard` when non-empty content is rendered, so eager platforms
+(e.g. DingTalk) do not post a blank card when a split turns out to carry no new
+content (e.g. `EventResult` with nothing after the steer). Unresolved tool rows
+are carried into the continuation segment so a tool result arriving after the
+split still lands on a card (the old card retains its own snapshot); a split at
+`EventResult` does not carry them. At `EventResult`, a split card finalizes with
+its own segment's streamed answer rather than replaying the full turn response;
+if the continuation card cannot be created, the fallback sends that segment
+only. Queued next-turn transitions reset the split state. Test:
+`TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer`.
 
 ### Pi RPC same-turn steering
 

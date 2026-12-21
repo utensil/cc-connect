@@ -4723,6 +4723,70 @@ type cardToolEntry struct {
 	Result string // filled by EventToolResult so the streaming card can render `↳ …` under each tool row
 }
 
+// deferredStreamingCard postpones CreateStreamingCard until there is non-empty
+// content to render. It is used for the continuation card after a steering
+// split so platforms that create their message eagerly (e.g. DingTalk) do not
+// post a blank card when a split event turns out to carry nothing new.
+// Failed() deliberately stays false until Finalize returns an error, so the
+// EventResult path computes the post-steer segment body and falls back to that
+// segment only instead of replaying the whole turn through normal messages.
+type deferredStreamingCard struct {
+	scp      StreamingCardPlatform
+	replyCtx any
+
+	mu     sync.Mutex
+	inner  StreamingCard
+	failed bool
+}
+
+func (c *deferredStreamingCard) ensure(ctx context.Context) (StreamingCard, error) {
+	if c.inner != nil {
+		return c.inner, nil
+	}
+	if c.failed {
+		return nil, errors.New("streaming card continuation: previously failed")
+	}
+	sc, err := c.scp.CreateStreamingCard(ctx, c.replyCtx)
+	if err != nil {
+		c.failed = true
+		return nil, err
+	}
+	c.inner = sc
+	return sc, nil
+}
+
+func (c *deferredStreamingCard) Update(ctx context.Context, content string) error {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sc, err := c.ensure(ctx)
+	if err != nil {
+		return err
+	}
+	return sc.Update(ctx, content)
+}
+
+func (c *deferredStreamingCard) Finalize(ctx context.Context, content string) error {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sc, err := c.ensure(ctx)
+	if err != nil {
+		return err
+	}
+	err = sc.Finalize(ctx, content)
+	if err != nil {
+		c.failed = true
+	}
+	return err
+}
+
+func (c *deferredStreamingCard) Failed() bool { return false }
+
 // buildCardContent constructs the full markdown for the streaming card.
 func buildCardContent(thinking string, tools []cardToolEntry, answer string) string {
 	var sb strings.Builder
@@ -5134,38 +5198,51 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// continues later content in a fresh message when a steering message was
 	// accepted during this turn. The steer path only sets the flag; all card
 	// accumulators stay owned by this event loop.
-	splitStreamCardIfPending := func() {
+	splitStreamCardIfPending := func(carryPendingTools bool) {
 		state.mu.Lock()
 		pending := state.streamSplitPending
 		if pending {
 			state.streamSplitPending = false
 		}
 		platform := state.platform
+		replyCtxForCard := state.replyCtx
 		state.mu.Unlock()
 		if !pending || streamCard == nil || streamCard.Failed() {
 			return
 		}
-		oldBody := buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String())
+		oldAnswer := normalizeReplyText(cardAnswerText.String())
+		oldAnswer = ctxSelfReportRe.ReplaceAllString(oldAnswer, "")
+		oldAnswer = strings.TrimRight(oldAnswer, "\n ")
+		oldBody := buildCardContent(cardThinkingText, cardToolCalls, oldAnswer)
 		if err := streamCard.Finalize(e.ctx, oldBody); err != nil {
-			slog.Debug("streaming card split finalize failed", "error", err, "session", sessionKey)
+			slog.Warn("streaming card split finalize failed", "error", err, "session", sessionKey)
 		}
-		cardShownAnswer += cardAnswerText.String()
+		cardShownAnswer += oldAnswer
 		cardThinkingText = ""
-		cardToolCalls = nil
+		if carryPendingTools {
+			// Keep unresolved tool rows in the continuation segment so a result
+			// arriving after the split still lands on a card (it is also kept on
+			// the finalized old card).
+			var pendingTools []cardToolEntry
+			for _, t := range cardToolCalls {
+				if t.Result == "" {
+					pendingTools = append(pendingTools, t)
+				}
+			}
+			cardToolCalls = pendingTools
+		} else {
+			cardToolCalls = nil
+		}
 		cardAnswerText.Reset()
+		segmentStart = len(textParts)
+		silentHold = false
 		cardSegmentSplit = true
 		scp, ok := platform.(StreamingCardPlatform)
 		if !ok {
 			streamCard = nil
 			return
 		}
-		sc, err := scp.CreateStreamingCard(e.ctx, replyCtx)
-		if err != nil {
-			slog.Warn("streaming card creation failed after steer, falling back to normal messages", "error", err, "session", sessionKey)
-			streamCard = nil
-			return
-		}
-		streamCard = sc
+		streamCard = &deferredStreamingCard{scp: scp, replyCtx: replyCtxForCard}
 		slog.Info("streaming card continues in a new message after steer", "session", sessionKey)
 	}
 
@@ -5374,7 +5451,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			sendWorkspace(p, replyCtx, e.i18n.T(MsgSessionRecovered))
 
 		case EventThinking:
-			splitStreamCardIfPending()
+			splitStreamCardIfPending(true)
 			if isEllipsisOnly(event.Content) {
 				break
 			}
@@ -5485,7 +5562,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolUse:
-			splitStreamCardIfPending()
+			splitStreamCardIfPending(true)
 			toolCount++
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
@@ -5680,7 +5757,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventText:
-			splitStreamCardIfPending()
+			splitStreamCardIfPending(true)
 			content := event.Content
 			if e.display.HideAgentFooter {
 				content = stripAgentFooterLines(content)
@@ -5926,7 +6003,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
-			splitStreamCardIfPending()
+			splitStreamCardIfPending(false)
 			cp.Finalize(ProgressCardStateCompleted)
 			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
@@ -6123,6 +6200,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							case shown != "" && strings.HasPrefix(shown, trimmed):
 								segment = ""
 							default:
+								slog.Debug("streaming card split: final response does not extend the shown prefix; using full response",
+									"session", sessionKey)
 								segment = fullResponse
 							}
 						}
@@ -6137,7 +6216,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					slog.Error("streaming card finalize failed, sending fallback", "error", err)
 					// Fallback: send the response as a normal message — but never
 					// for a silent reply, which has no deliverable content.
-					if !isSilent {
+					if !isSilent && strings.TrimSpace(cardBody) != "" {
 						for _, chunk := range splitMessage(cardBody, maxPlatformMessageLen) {
 							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
 								return
