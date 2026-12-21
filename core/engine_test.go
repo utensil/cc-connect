@@ -17325,6 +17325,393 @@ func TestProcessInteractiveEvents_StreamingCard_BareNoReply_Suppressed(t *testin
 	}
 }
 
+// splitRecordingCard records both streamed updates and the final content so the
+// steer-split test can wait for precise progress points without sleeps.
+type splitRecordingCard struct {
+	mu        sync.Mutex
+	updates   []string
+	final     bool
+	finalBody string
+}
+
+func (c *splitRecordingCard) Update(_ context.Context, content string) error {
+	c.mu.Lock()
+	c.updates = append(c.updates, content)
+	c.mu.Unlock()
+	return nil
+}
+func (c *splitRecordingCard) Finalize(_ context.Context, content string) error {
+	c.mu.Lock()
+	c.final = true
+	c.finalBody = content
+	c.mu.Unlock()
+	return nil
+}
+func (c *splitRecordingCard) Failed() bool { return false }
+func (c *splitRecordingCard) hasUpdate(sub string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, u := range c.updates {
+		if strings.Contains(u, sub) {
+			return true
+		}
+	}
+	return false
+}
+func (c *splitRecordingCard) finalizedBody() (bool, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.final, c.finalBody
+}
+
+// splitRecordingCardPlatform creates a fresh recording card for every
+// CreateStreamingCard call so a steer-continuation message is observable as a
+// second card.
+type splitRecordingCardPlatform struct {
+	stubPlatformEngine
+	mu    sync.Mutex
+	cards []*splitRecordingCard
+}
+
+func (p *splitRecordingCardPlatform) CreateStreamingCard(_ context.Context, _ any) (StreamingCard, error) {
+	card := &splitRecordingCard{}
+	p.mu.Lock()
+	p.cards = append(p.cards, card)
+	p.mu.Unlock()
+	return card, nil
+}
+func (p *splitRecordingCardPlatform) snapshotCards() []*splitRecordingCard {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cp := make([]*splitRecordingCard, len(p.cards))
+	copy(cp, p.cards)
+	return cp
+}
+
+type steerableControllableSession struct {
+	*controllableAgentSession
+	mu      sync.Mutex
+	steered []string
+}
+
+func (s *steerableControllableSession) Steer(prompt string) error {
+	s.mu.Lock()
+	s.steered = append(s.steered, prompt)
+	s.mu.Unlock()
+	return nil
+}
+func (s *steerableControllableSession) steeredPrompts() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.steered...)
+}
+
+func TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer(t *testing.T) {
+	p := &splitRecordingCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "zulip"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "zulip:stream:tasks:steer-split"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	if !session.TryLock() {
+		t.Fatal("failed to mark session busy")
+	}
+	defer session.Unlock()
+
+	agentSession := &steerableControllableSession{
+		controllableAgentSession: newControllableSession("s-steer-split"),
+	}
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-steer-split",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[sessionKey] = state
+	e.interactiveMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-steer-split", time.Now(), nil, nil, state.replyCtx)
+	}()
+
+	waitFor := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			if cond() {
+				return
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", desc)
+			default:
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}
+
+	waitFor("initial streaming card", func() bool { return len(p.snapshotCards()) >= 1 })
+	first := p.snapshotCards()[0]
+	agentSession.events <- Event{Type: EventText, Content: "before steer"}
+	waitFor("first card update", func() bool { return first.hasUpdate("before steer") })
+
+	msg := &Message{
+		SessionKey: sessionKey,
+		Platform:   "zulip",
+		UserID:     "u1",
+		UserName:   "user",
+		Content:    "focus on the next step",
+		ReplyCtx:   "ctx-steer-split",
+	}
+	if !e.steerBusyMessage(p, msg, sessionKey) {
+		t.Fatal("busy steer should be handled")
+	}
+	if got := agentSession.steeredPrompts(); len(got) != 1 {
+		t.Fatalf("steered prompts = %#v, want one steering prompt", got)
+	}
+
+	agentSession.events <- Event{Type: EventText, Content: "after steer"}
+	waitFor("second streaming card", func() bool { return len(p.snapshotCards()) >= 2 })
+	cards := p.snapshotCards()
+	first, second := cards[0], cards[1]
+	waitFor("second card update", func() bool { return second.hasUpdate("after steer") })
+
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+
+	firstFinal, firstBody := first.finalizedBody()
+	if !firstFinal || !strings.Contains(firstBody, "before steer") {
+		t.Fatalf("first card final = (%v, %q), want finalized body containing pre-steer text", firstFinal, firstBody)
+	}
+	if strings.Contains(firstBody, "after steer") {
+		t.Fatalf("first card final body leaked post-steer text: %q", firstBody)
+	}
+	secondFinal, secondBody := second.finalizedBody()
+	if !secondFinal || !strings.Contains(secondBody, "after steer") {
+		t.Fatalf("second card final = (%v, %q), want finalized body containing post-steer text", secondFinal, secondBody)
+	}
+	if strings.Contains(secondBody, "before steer") {
+		t.Fatalf("second card final body replayed pre-steer text: %q", secondBody)
+	}
+	if got := len(p.snapshotCards()); got != 2 {
+		t.Fatalf("cards created = %d, want exactly 2", got)
+	}
+}
+
+// startSteerSplitTurn starts a streaming-card turn in the background and
+// returns the stack needed by the split regression tests.
+func startSteerSplitTurn(t *testing.T, p StreamingCardPlatform) (*Engine, *steerableControllableSession, *interactiveState, string, string, chan struct{}) {
+	t.Helper()
+	platform, ok := p.(Platform)
+	if !ok {
+		t.Fatal("test platform is not a core.Platform")
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{platform}, "", LangEnglish)
+	sessionKey := "zulip:stream:tasks:steer-split-case"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	if !session.TryLock() {
+		t.Fatal("failed to mark session busy")
+	}
+	agentSession := &steerableControllableSession{
+		controllableAgentSession: newControllableSession("s-steer-split-case"),
+	}
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     platform,
+		replyCtx:     "ctx-steer-split-case",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[sessionKey] = state
+	e.interactiveMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer session.Unlock()
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-steer-split-case", time.Now(), nil, nil, state.replyCtx)
+	}()
+	return e, agentSession, state, sessionKey, "ctx-steer-split-case", done
+}
+
+func waitForSteerSplit(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		if cond() {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", desc)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// A steer followed by an EventResult-only answer (no post-steer EventText)
+// must still create the continuation card with the final answer.
+func TestProcessInteractiveEvents_StreamingCardSplitEventResultOnlyAnswer(t *testing.T) {
+	p := &splitRecordingCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "zulip"}}
+	e, agentSession, _, sessionKey, replyCtx, done := startSteerSplitTurn(t, p)
+
+	waitForSteerSplit(t, "initial card", func() bool { return len(p.snapshotCards()) >= 1 })
+	agentSession.events <- Event{Type: EventText, Content: "before steer"}
+	first := p.snapshotCards()[0]
+	waitForSteerSplit(t, "first card update", func() bool { return first.hasUpdate("before steer") })
+
+	if !e.steerBusyMessage(p, &Message{SessionKey: sessionKey, Content: "steer", ReplyCtx: replyCtx}, sessionKey) {
+		t.Fatal("busy steer should be handled")
+	}
+	agentSession.events <- Event{Type: EventResult, Content: "final answer only", Done: true}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+	cards := p.snapshotCards()
+	if len(cards) != 2 {
+		t.Fatalf("cards created = %d, want 2", len(cards))
+	}
+	ok, body := cards[1].finalizedBody()
+	if !ok || !strings.Contains(body, "final answer only") {
+		t.Fatalf("continuation card final = (%v, %q), want final answer only", ok, body)
+	}
+	if strings.Contains(body, "before steer") {
+		t.Fatalf("continuation card replayed pre-steer text: %q", body)
+	}
+}
+
+// A steer with no post-steer content must finalize the old card and NOT create
+// a blank continuation card (important for eager-card platforms such as DingTalk).
+func TestProcessInteractiveEvents_StreamingCardSplitNoContinuationWhenNothingFollows(t *testing.T) {
+	p := &splitRecordingCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "dingtalk"}}
+	e, agentSession, _, sessionKey, replyCtx, done := startSteerSplitTurn(t, p)
+
+	waitForSteerSplit(t, "initial card", func() bool { return len(p.snapshotCards()) >= 1 })
+	agentSession.events <- Event{Type: EventText, Content: "before steer"}
+	first := p.snapshotCards()[0]
+	waitForSteerSplit(t, "first card update", func() bool { return first.hasUpdate("before steer") })
+
+	if !e.steerBusyMessage(p, &Message{SessionKey: sessionKey, Content: "steer", ReplyCtx: replyCtx}, sessionKey) {
+		t.Fatal("busy steer should be handled")
+	}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+	if got := len(p.snapshotCards()); got != 1 {
+		t.Fatalf("cards created = %d, want 1 (no blank continuation)", got)
+	}
+	ok, body := first.finalizedBody()
+	if !ok || !strings.Contains(body, "before steer") {
+		t.Fatalf("old card final = (%v, %q), want finalized pre-steer text", ok, body)
+	}
+}
+
+// A tool result that arrives after the split still lands on the continuation
+// card (unresolved tool rows are carried into the new segment).
+func TestProcessInteractiveEvents_StreamingCardSplitKeepsLateToolResult(t *testing.T) {
+	p := &splitRecordingCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "zulip"}}
+	e, agentSession, _, sessionKey, replyCtx, done := startSteerSplitTurn(t, p)
+
+	waitForSteerSplit(t, "initial card", func() bool { return len(p.snapshotCards()) >= 1 })
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"}
+	first := p.snapshotCards()[0]
+	waitForSteerSplit(t, "tool row on first card", func() bool { return first.hasUpdate("Bash") })
+
+	if !e.steerBusyMessage(p, &Message{SessionKey: sessionKey, Content: "steer", ReplyCtx: replyCtx}, sessionKey) {
+		t.Fatal("busy steer should be handled")
+	}
+	agentSession.events <- Event{Type: EventThinking, Content: "thinking after steer"}
+	waitForSteerSplit(t, "continuation card", func() bool { return len(p.snapshotCards()) >= 2 })
+	second := p.snapshotCards()[1]
+	waitForSteerSplit(t, "continuation card update", func() bool { return second.hasUpdate("thinking after steer") })
+
+	agentSession.events <- Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "late-result"}
+	waitForSteerSplit(t, "late tool result on continuation card", func() bool { return second.hasUpdate("late-result") })
+
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+	ok, body := second.finalizedBody()
+	if !ok || !strings.Contains(body, "late-result") || !strings.Contains(body, "Bash") {
+		t.Fatalf("continuation card final = (%v, %q), want carried tool row with late result", ok, body)
+	}
+}
+
+// failingSecondCardPlatform fails the continuation card's CreateStreamingCard.
+type failingSecondCardPlatform struct {
+	stubPlatformEngine
+	mu    sync.Mutex
+	calls int
+	cards []*splitRecordingCard
+}
+
+func (p *failingSecondCardPlatform) CreateStreamingCard(_ context.Context, _ any) (StreamingCard, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if p.calls == 2 {
+		return nil, errors.New("continuation card creation failed")
+	}
+	card := &splitRecordingCard{}
+	p.cards = append(p.cards, card)
+	return card, nil
+}
+func (p *failingSecondCardPlatform) snapshotCards() []*splitRecordingCard {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cp := make([]*splitRecordingCard, len(p.cards))
+	copy(cp, p.cards)
+	return cp
+}
+
+// If creating the continuation card fails, the EventResult fallback must send
+// only the post-steer segment, never the full turn response (which would replay
+// pre-steer text already shown in the finalized old card).
+func TestProcessInteractiveEvents_StreamingCardSplitCreateFailureSendsSegmentOnly(t *testing.T) {
+	p := &failingSecondCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "zulip"}}
+	e, agentSession, _, sessionKey, replyCtx, done := startSteerSplitTurn(t, p)
+
+	waitForSteerSplit(t, "initial card", func() bool { return len(p.snapshotCards()) >= 1 })
+	agentSession.events <- Event{Type: EventText, Content: "before steer"}
+	first := p.snapshotCards()[0]
+	waitForSteerSplit(t, "first card update", func() bool { return first.hasUpdate("before steer") })
+
+	if !e.steerBusyMessage(p, &Message{SessionKey: sessionKey, Content: "steer", ReplyCtx: replyCtx}, sessionKey) {
+		t.Fatal("busy steer should be handled")
+	}
+	agentSession.events <- Event{Type: EventText, Content: "after steer"}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+	sent := p.getSent()
+	var combined strings.Builder
+	for _, m := range sent {
+		combined.WriteString(m)
+		combined.WriteString("\n")
+	}
+	got := combined.String()
+	if !strings.Contains(got, "after steer") {
+		t.Fatalf("fallback sent = %q, want post-steer segment", got)
+	}
+	if strings.Contains(got, "before steer") {
+		t.Fatalf("fallback replayed pre-steer text: %q", got)
+	}
+}
+
 func TestCmdAgent_SetsSessionOverride(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	agent := &stubModelModeAgent{}

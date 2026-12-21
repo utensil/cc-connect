@@ -170,6 +170,29 @@ FIFO queue; explicit `/steer` remains available and reports its failure.
 - Fork merge commit: [c0c76ab7](https://github.com/utensil/cc-connect/commit/c0c76ab7).
 - Merge record: [PR #1](https://github.com/utensil/cc-connect/pull/1).
 
+### Streaming card continues in a new message after steering
+
+A turn's streaming card used to keep editing one message for the whole turn.
+When a steering message was injected mid-turn, every later edit landed on the
+card above the steering message(s) and their acknowledgements, so reading the
+progress meant scrolling back up. `sendSteer` now sets
+`interactiveState.streamSplitPending` after `Steer()` succeeds; before
+processing the next streaming-card event (thinking/tool use/text) or the final
+result, `processInteractiveEvents` finalizes the current card with what it has
+accumulated and starts a fresh continuation card for post-steer content. This is
+core behavior with no platform API change: Zulip, Slack and DingTalk cards all
+split. The continuation uses a deferred card wrapper that only calls
+`CreateStreamingCard` when non-empty content is rendered, so eager platforms
+(e.g. DingTalk) do not post a blank card when a split turns out to carry no new
+content (e.g. `EventResult` with nothing after the steer). Unresolved tool rows
+are carried into the continuation segment so a tool result arriving after the
+split still lands on a card (the old card retains its own snapshot); a split at
+`EventResult` does not carry them. At `EventResult`, a split card finalizes with
+its own segment's streamed answer rather than replaying the full turn response;
+if the continuation card cannot be created, the fallback sends that segment
+only. Queued next-turn transitions reset the split state. Test:
+`TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer`.
+
 ### Pi RPC same-turn steering
 
 Pi sessions in persistent RPC mode implement `SessionSteerer` with Pi's native
