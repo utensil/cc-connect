@@ -554,6 +554,11 @@ type interactiveState struct {
 	// currentTurnUserMessageTimeMs is the UserMessageTimeMs for the in-flight
 	// foreground turn (including a queued turn after EventResult).
 	currentTurnUserMessageTimeMs int64
+	// streamSplitPending is set when a steering message is accepted during the
+	// active turn. The event loop consumes it before the next streaming-card
+	// update: it finalizes the current card message and continues later content
+	// in a fresh message so post-steer edits stay below the steering message.
+	streamSplitPending bool
 }
 
 // latestUserMessageWatermarkLocked returns the highest UserMessageTimeMs among
@@ -5061,6 +5066,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Set during EventResult handling for multi-round quiet turns.
 	var doneReaction func()
 	defer func() {
+		state.mu.Lock()
+		state.streamSplitPending = false
+		state.mu.Unlock()
 		if stopTyping != nil {
 			stopTyping()
 		}
@@ -5093,6 +5101,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardToolCalls []cardToolEntry  // track tool calls for card content
 	var cardThinkingText string        // latest thinking text
 	var cardAnswerText strings.Builder // accumulated answer text
+	var cardSegmentSplit bool          // current card began after a steering split
+	var cardShownAnswer string         // answer text finalized in earlier card segments
 	liveOutput := liveOutputEnabledForAgent(e.streamPreview, replyAgent)
 
 	if liveOutput {
@@ -5119,6 +5129,45 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		cp.disable()
 	}
 	state.mu.Unlock()
+
+	// splitStreamCardIfPending finishes the current streaming card message and
+	// continues later content in a fresh message when a steering message was
+	// accepted during this turn. The steer path only sets the flag; all card
+	// accumulators stay owned by this event loop.
+	splitStreamCardIfPending := func() {
+		state.mu.Lock()
+		pending := state.streamSplitPending
+		if pending {
+			state.streamSplitPending = false
+		}
+		platform := state.platform
+		state.mu.Unlock()
+		if !pending || streamCard == nil || streamCard.Failed() {
+			return
+		}
+		oldBody := buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String())
+		if err := streamCard.Finalize(e.ctx, oldBody); err != nil {
+			slog.Debug("streaming card split finalize failed", "error", err, "session", sessionKey)
+		}
+		cardShownAnswer += cardAnswerText.String()
+		cardThinkingText = ""
+		cardToolCalls = nil
+		cardAnswerText.Reset()
+		cardSegmentSplit = true
+		scp, ok := platform.(StreamingCardPlatform)
+		if !ok {
+			streamCard = nil
+			return
+		}
+		sc, err := scp.CreateStreamingCard(e.ctx, replyCtx)
+		if err != nil {
+			slog.Warn("streaming card creation failed after steer, falling back to normal messages", "error", err, "session", sessionKey)
+			streamCard = nil
+			return
+		}
+		streamCard = sc
+		slog.Info("streaming card continues in a new message after steer", "session", sessionKey)
+	}
 
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
@@ -5325,6 +5374,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			sendWorkspace(p, replyCtx, e.i18n.T(MsgSessionRecovered))
 
 		case EventThinking:
+			splitStreamCardIfPending()
 			if isEllipsisOnly(event.Content) {
 				break
 			}
@@ -5435,6 +5485,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolUse:
+			splitStreamCardIfPending()
 			toolCount++
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
@@ -5629,6 +5680,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventText:
+			splitStreamCardIfPending()
 			content := event.Content
 			if e.display.HideAgentFooter {
 				content = stripAgentFooterLines(content)
@@ -5874,6 +5926,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			splitStreamCardIfPending()
 			cp.Finalize(ProgressCardStateCompleted)
 			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
@@ -6052,6 +6105,30 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// without leaking the marker, and skip the fallback send that
 				// would otherwise post the suppressed marker verbatim.
 				cardBody := fullResponse
+				if cardSegmentSplit {
+					// This card only carries the part of the turn after a steering
+					// split; never replay earlier segments' response into it.
+					segment := normalizeReplyText(cardAnswerText.String())
+					segment = ctxSelfReportRe.ReplaceAllString(segment, "")
+					segment = strings.TrimRight(segment, "\n ")
+					if strings.TrimSpace(segment) == "" {
+						trimmed := strings.TrimSpace(fullResponse)
+						shown := normalizeReplyText(cardShownAnswer)
+						shown = ctxSelfReportRe.ReplaceAllString(shown, "")
+						shown = strings.TrimSpace(shown)
+						if trimmed != "" {
+							switch {
+							case shown != "" && strings.HasPrefix(trimmed, shown):
+								segment = strings.TrimSpace(strings.TrimPrefix(trimmed, shown))
+							case shown != "" && strings.HasPrefix(shown, trimmed):
+								segment = ""
+							default:
+								segment = fullResponse
+							}
+						}
+					}
+					cardBody = segment
+				}
 				if isSilent {
 					cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
 				}
@@ -6061,7 +6138,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					// Fallback: send the response as a normal message — but never
 					// for a silent reply, which has no deliverable content.
 					if !isSilent {
-						for _, chunk := range splitMessage(fullResponse, maxPlatformMessageLen) {
+						for _, chunk := range splitMessage(cardBody, maxPlatformMessageLen) {
 							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
 								return
 							}
@@ -6344,6 +6421,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				cardToolCalls = nil
 				cardThinkingText = ""
 				cardAnswerText.Reset()
+				cardSegmentSplit = false
+				cardShownAnswer = ""
+				state.mu.Lock()
+				state.streamSplitPending = false
+				state.mu.Unlock()
 
 				// Try to create a new streaming card for the queued turn
 				if liveOutput {
@@ -10977,7 +11059,7 @@ func (e *Engine) cmdSteer(p Platform, msg *Message, args []string) bool {
 	}
 
 	prompt := e.buildSenderPrompt(text, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
-	if err := e.sendSteer(p, msg, agentSession, prompt); err != nil {
+	if err := e.sendSteer(p, msg, state, agentSession, prompt); err != nil {
 		if errors.Is(err, ErrSteerDeferred) {
 			// The guidance cannot be injected right now. Queue it as the next turn's
 			// first message: replying "applied" would be false, and dropping it would
@@ -11017,7 +11099,7 @@ func (e *Engine) steerBusyMessage(p Platform, msg *Message, interactiveKey strin
 	}
 
 	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
-	if err := e.sendSteer(p, msg, agentSession, prompt); err != nil {
+	if err := e.sendSteer(p, msg, state, agentSession, prompt); err != nil {
 		// "Not right now" is not a failure: a permission prompt is pending, or a
 		// previous steer is still settling. Return false so the caller's durable
 		// queue path keeps the message; it acknowledges with the neutral
@@ -11035,7 +11117,7 @@ func (e *Engine) steerBusyMessage(p Platform, msg *Message, interactiveKey strin
 	return true
 }
 
-func (e *Engine) sendSteer(p Platform, msg *Message, agentSession AgentSession, prompt string) error {
+func (e *Engine) sendSteer(p Platform, msg *Message, state *interactiveState, agentSession AgentSession, prompt string) error {
 	steerer, ok := agentSession.(SessionSteerer)
 	if !ok {
 		return ErrNotSupported
@@ -11043,6 +11125,14 @@ func (e *Engine) sendSteer(p Platform, msg *Message, agentSession AgentSession, 
 
 	if err := steerer.Steer(prompt); err != nil {
 		return err
+	}
+
+	// Continue the streaming card in a fresh message after a steer: editing the
+	// old card would put the post-steer progress above the steering message.
+	if state != nil {
+		state.mu.Lock()
+		state.streamSplitPending = true
+		state.mu.Unlock()
 	}
 
 	e.acknowledgeOrReply(p, msg, MessageAckSteered, MsgSteerSent)

@@ -108,6 +108,22 @@ handler, so a blocking command (e.g. a `!` shell pass) shows it after its own ou
 before. Tests: `TestProcessMessage_SteerAckReplacesInboundReaction` and
 `TestAcknowledgeMessage_SlowRealmDoesNotFallBackToText`.
 
+Streaming card continues in a new message after a steer (2026-12-21): a turn's
+streaming card used to keep editing one message for the whole turn. When a
+steering message was injected mid-turn, every later edit landed on the card
+above the steering message(s) and their acknowledgements, so reading the
+progress meant scrolling back up. `processInteractiveEvents` now checks a
+`streamSplitPending` flag set by `sendSteer` before processing the next card
+event (or the final result): it finalizes the current card with what it has
+accumulated and calls `CreateStreamingCard` again, so the continuation starts a
+fresh message below the steering messages and accumulates only post-steer
+thinking/tools/answer. A tool result already in flight still updates the old
+card. At `EventResult`, a split card finalizes with its own segment's streamed
+answer instead of replaying the full turn response. No platform API changes:
+any `StreamingCardPlatform` gets this behavior; cards that lazily post on first
+update (e.g. Zulip) don't post an empty continuation. Test:
+`TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer`.
+
 Zulip inbound recovery is **in-process** (2026-12-19; replaces the exit-75
 poll-stall watchdog from PR #46). A `/events` long-poll can stall or a queue can
 be rejected; recovering by exiting the process (exit 75 → supervisor restart)
