@@ -706,6 +706,22 @@ disabled_platforms = ["feishu"]
 	}
 }
 
+func TestLoad_StreamPreviewCardMinInitialChars(t *testing.T) {
+	configPath := writeConfigFixture(t, baseConfigTOML+`
+
+[stream_preview]
+card_min_initial_chars = 42
+`)
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if cfg.StreamPreview.CardMinInitialChars == nil || *cfg.StreamPreview.CardMinInitialChars != 42 {
+		t.Fatalf("StreamPreview.CardMinInitialChars = %v, want 42", cfg.StreamPreview.CardMinInitialChars)
+	}
+}
+
 func TestLoad_MissingEnvPlaceholderBecomesEmptyString(t *testing.T) {
 
 	configPath := writeConfigFixture(t, `

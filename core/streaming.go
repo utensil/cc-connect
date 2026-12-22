@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // StreamPreviewCfg controls the streaming preview behavior.
@@ -16,21 +17,70 @@ type StreamPreviewCfg struct {
 	// disabled: streaming previews, compact progress messages, and streaming
 	// cards. Names are matched case-insensitively against Agent.Name().
 	DisabledAgents []string
-	IntervalMs        int      // minimum ms between updates (default 1500)
-	MinDeltaChars     int      // minimum new chars before sending an update (default 30)
-	MaxChars          int      // max preview length (default 2000)
+	IntervalMs     int // minimum ms between updates (default 1500)
+	MinDeltaChars  int // minimum new chars before sending an update (default 30)
+	MaxChars       int // max preview length (default 2000)
+	// CardMinInitialChars is the minimum rune count a streaming card's rendered
+	// body must reach before the card's first Update is forwarded to the
+	// platform. 0 lets the first non-empty update through (the old behaviour).
+	CardMinInitialChars int
 }
 
 // DefaultStreamPreviewCfg returns sensible defaults.
 func DefaultStreamPreviewCfg() StreamPreviewCfg {
 	return StreamPreviewCfg{
-		Enabled:           true,
-		DisabledPlatforms: nil,
-		DisabledAgents:    nil,
-		IntervalMs:        1500,
-		MinDeltaChars:     30,
-		MaxChars:          2000,
+		Enabled:             true,
+		DisabledPlatforms:   nil,
+		DisabledAgents:      nil,
+		IntervalMs:          1500,
+		MinDeltaChars:       30,
+		MaxChars:            2000,
+		CardMinInitialChars: 80,
 	}
+}
+
+// minInitialContentStreamingCard holds back a streaming card's first message
+// until the rendered body has enough content to be worth showing. The engine
+// drives StreamingCard.Update on every streamed chunk, starting with the
+// first token; forwarding that chunk makes the platform post a message
+// holding a single word that then sits unchanged until the rest of the reply
+// streams in, usually seconds or minutes later. While the body is shorter
+// than minRunes the update is dropped before it reaches the platform card, so
+// the platform's lazy first post happens once a meaningful body exists.
+// Finalize is always forwarded, so a short final reply still reaches the user,
+// and minRunes <= 0 disables the gate.
+type minInitialContentStreamingCard struct {
+	inner    StreamingCard
+	minRunes int
+	opened   bool
+}
+
+// withMinInitialContent wraps card so its first Update waits for minRunes
+// runes of content. A non-positive threshold or nil card is returned as-is.
+func withMinInitialContent(card StreamingCard, minRunes int) StreamingCard {
+	if card == nil || minRunes <= 0 {
+		return card
+	}
+	return &minInitialContentStreamingCard{inner: card, minRunes: minRunes}
+}
+
+func (c *minInitialContentStreamingCard) Update(ctx context.Context, content string) error {
+	if !c.opened {
+		if utf8.RuneCountInString(strings.TrimSpace(content)) < c.minRunes {
+			return nil
+		}
+		c.opened = true
+	}
+	return c.inner.Update(ctx, content)
+}
+
+func (c *minInitialContentStreamingCard) Finalize(ctx context.Context, content string) error {
+	c.opened = true
+	return c.inner.Finalize(ctx, content)
+}
+
+func (c *minInitialContentStreamingCard) Failed() bool {
+	return c.inner.Failed()
 }
 
 // streamPreview manages the state and throttling of a single streaming preview.

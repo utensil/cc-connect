@@ -609,3 +609,185 @@ func TestStreamPreview_UnfreezeIdempotent(t *testing.T) {
 		t.Fatal("canPreview() = false after no-op unfreeze, want true")
 	}
 }
+
+// spyStreamingCard records every Update/Finalize the engine forwards, so the
+// minInitialContentStreamingCard wrapper can be tested without a platform.
+type spyStreamingCard struct {
+	mu      sync.Mutex
+	updates []string
+	final   string
+}
+
+func (c *spyStreamingCard) Update(_ context.Context, content string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.updates = append(c.updates, content)
+	return nil
+}
+
+func (c *spyStreamingCard) Finalize(_ context.Context, content string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.final = content
+	return nil
+}
+
+func (c *spyStreamingCard) Failed() bool { return false }
+
+func (c *spyStreamingCard) updateCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.updates)
+}
+
+// The engine calls Update with the very first streamed token. Without a floor
+// the platform card posts a one-word message that then sits untouched until the
+// rest of the reply arrives. Updates shorter than the floor must not reach the
+// platform card; the first body that qualifies opens it, and later updates pass
+// through normally.
+func TestMinInitialContentStreamingCard_DelaysFirstUpdate(t *testing.T) {
+	inner := &spyStreamingCard{}
+	card := withMinInitialContent(inner, 10)
+	if card == nil {
+		t.Fatal("withMinInitialContent() returned nil card")
+	}
+
+	ctx := context.Background()
+	if err := card.Update(ctx, "Let"); err != nil {
+		t.Fatalf("Update(short) error = %v", err)
+	}
+	if got := inner.updateCount(); got != 0 {
+		t.Fatalf("short first update reached the platform card: %d update(s) %#v", got, inner.updates)
+	}
+
+	body := "Let me explain the full answer."
+	if err := card.Update(ctx, body); err != nil {
+		t.Fatalf("Update(qualified) error = %v", err)
+	}
+	if inner.updateCount() != 1 || inner.updates[0] != body {
+		t.Fatalf("first qualified update = %#v, want [%q]", inner.updates, body)
+	}
+
+	// Once opened, the gate stays open: a later short update is forwarded.
+	if err := card.Update(ctx, body+" More"); err != nil {
+		t.Fatalf("Update(after open) error = %v", err)
+	}
+	if got := inner.updateCount(); got != 2 {
+		t.Fatalf("update after open was dropped: %d update(s)", got)
+	}
+}
+
+// A reply whose final body is shorter than the floor must still be delivered:
+// Finalize always forwards and opens the card.
+func TestMinInitialContentStreamingCard_FinalizeBypassesGate(t *testing.T) {
+	inner := &spyStreamingCard{}
+	card := withMinInitialContent(inner, 80)
+
+	if err := card.Update(context.Background(), "ok"); err != nil {
+		t.Fatalf("Update(short) error = %v", err)
+	}
+	if got := inner.updateCount(); got != 0 {
+		t.Fatalf("short update reached the platform card: %d update(s)", got)
+	}
+	if err := card.Finalize(context.Background(), "ok"); err != nil {
+		t.Fatalf("Finalize(short) error = %v", err)
+	}
+	if inner.final != "ok" {
+		t.Fatalf("final body = %q, want %q", inner.final, "ok")
+	}
+}
+
+// A zero/negative threshold is a no-op: the card is returned unchanged.
+func TestWithMinInitialContent_DisabledWhenNonPositive(t *testing.T) {
+	inner := &spyStreamingCard{}
+	for _, n := range []int{0, -1} {
+		if got := withMinInitialContent(inner, n); got != inner {
+			t.Fatalf("withMinInitialContent(%d) wrapped the card, want unchanged", n)
+		}
+	}
+	if got := withMinInitialContent(nil, 80); got != nil {
+		t.Fatal("withMinInitialContent(nil) must return nil")
+	}
+}
+
+// End-to-end wiring: a turn whose first streamed chunk is one word must not
+// forward that word to the platform card, but the final body must land.
+type captureStreamCard struct {
+	mu      sync.Mutex
+	updates []string
+	final   string
+}
+
+func (c *captureStreamCard) Update(_ context.Context, content string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.updates = append(c.updates, content)
+	return nil
+}
+
+func (c *captureStreamCard) Finalize(_ context.Context, content string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.final = content
+	return nil
+}
+
+func (c *captureStreamCard) Failed() bool { return false }
+
+func (c *captureStreamCard) updateList() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.updates...)
+}
+
+type captureStreamCardPlatform struct {
+	stubPlatformEngine
+	card *captureStreamCard
+}
+
+func (p *captureStreamCardPlatform) CreateStreamingCard(_ context.Context, _ any) (StreamingCard, error) {
+	return p.card, nil
+}
+
+func TestProcessInteractiveEvents_StreamingCardFirstWordNotPosted(t *testing.T) {
+	card := &captureStreamCard{}
+	p := &captureStreamCardPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "slack"},
+		card:               card,
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetStreamPreviewCfg(StreamPreviewCfg{
+		Enabled:             true,
+		IntervalMs:          1500,
+		MinDeltaChars:       30,
+		MaxChars:            2000,
+		CardMinInitialChars: 20,
+	})
+	sessionKey := "slack:user-streamcard-min-initial"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-streamcard-min-initial")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-streamcard-min-initial",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "Let"}
+	agentSession.events <- Event{Type: EventText, Content: " me explain the full answer in detail."}
+	agentSession.events <- Event{Type: EventResult, Content: "Let me explain the full answer in detail.", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-streamcard-min-initial", time.Now(), nil, nil, state.replyCtx)
+
+	for _, u := range card.updateList() {
+		if u == "Let" {
+			t.Fatalf("first-word body was forwarded to the platform card: %#v", card.updateList())
+		}
+	}
+	if len(card.updateList()) == 0 {
+		t.Fatal("qualified answer body never reached the streaming card")
+	}
+	if card.final == "" || !strings.Contains(card.final, "full answer in detail") {
+		t.Fatalf("final body = %q, want the full answer", card.final)
+	}
+}

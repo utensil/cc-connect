@@ -193,6 +193,24 @@ if the continuation card cannot be created, the fallback sends that segment
 only. Queued next-turn transitions reset the split state. Test:
 `TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer`.
 
+### Streaming card first message waits for enough content
+
+The engine drives `StreamingCard.Update` with every streamed chunk, starting
+with the first token. Because the card implementations post lazily on the
+first non-empty body, a turn that opened with a single word posted a message
+holding just that word and left it sitting there until the next chunk arrived
+— often seconds or minutes later while the agent kept working. A
+`minInitialContentStreamingCard` wrapper now drops the card's `Update` calls
+until the rendered body reaches `card_min_initial_chars` runes
+(`[stream_preview]`, default 80; `0` restores posting at the first token), so
+the platform card's first post carries a meaningful body. The wrapper covers
+the turn's main card, the post-steer continuation card, and the queued
+next-turn card; `Finalize` is always forwarded so a short final reply still
+lands. Tests: `TestMinInitialContentStreamingCard_DelaysFirstUpdate`,
+`TestMinInitialContentStreamingCard_FinalizeBypassesGate`,
+`TestWithMinInitialContent_DisabledWhenNonPositive`,
+`TestProcessInteractiveEvents_StreamingCardFirstWordNotPosted`.
+
 ### Pi RPC same-turn steering
 
 Pi sessions in persistent RPC mode implement `SessionSteerer` with Pi's native
