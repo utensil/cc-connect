@@ -5174,7 +5174,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if sc, err := scp.CreateStreamingCard(e.ctx, state.replyCtx); err != nil {
 				slog.Warn("streaming card creation failed, falling back to normal messages", "error", err)
 			} else {
-				streamCard = sc
+				streamCard = withMinInitialContent(sc, e.streamPreview.CardMinInitialChars)
 				slog.Info("streaming card created for turn", "session", sessionKey)
 			}
 		}
@@ -5242,7 +5242,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			streamCard = nil
 			return
 		}
-		streamCard = &deferredStreamingCard{scp: scp, replyCtx: replyCtxForCard}
+		streamCard = withMinInitialContent(&deferredStreamingCard{scp: scp, replyCtx: replyCtxForCard}, e.streamPreview.CardMinInitialChars)
 		slog.Info("streaming card continues in a new message after steer", "session", sessionKey)
 	}
 
@@ -6512,7 +6512,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if sc, err := scp.CreateStreamingCard(e.ctx, queued.replyCtx); err != nil {
 							slog.Warn("streaming card creation failed for queued turn", "error", err)
 						} else {
-							streamCard = sc
+							streamCard = withMinInitialContent(sc, e.streamPreview.CardMinInitialChars)
 						}
 					}
 				}

@@ -193,6 +193,32 @@ if the continuation card cannot be created, the fallback sends that segment
 only. Queued next-turn transitions reset the split state. Test:
 `TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer`.
 
+### Streaming card first message waits for enough content
+
+The engine drives `StreamingCard.Update` with every streamed chunk, starting
+with the first token. Lazy cards (`zulipStreamingCard`, `slackStreamingCard`)
+post their message on the first non-empty `Update`, so a turn that opened with
+a single word posted a message holding just that word and left it sitting
+there until the next chunk arrived — often seconds or minutes later while the
+agent kept working. A `minInitialContentStreamingCard` wrapper now drops the
+card's `Update` calls until the rendered card body (thinking/tool rows
+included, surrounding whitespace trimmed) reaches `card_min_initial_chars`
+runes (`[stream_preview]`, default 80; `0` restores posting at the first
+token), so a lazy card's first post carries a meaningful body. The wrapper
+covers the turn's main card, the post-steer continuation card, and the queued
+next-turn card; `Finalize` is always forwarded so a short final reply still
+lands. Trade-off: DingTalk's `CreateStreamingCard` delivers its AI card
+eagerly at turn start (empty), so with the default gate that card now stays
+blank longer instead of filling at the first token; set
+`card_min_initial_chars = 0` to keep the old behaviour. Tests:
+`TestMinInitialContentStreamingCard_DelaysFirstUpdate`,
+`TestMinInitialContentStreamingCard_FinalizeBypassesGate`,
+`TestMinInitialContentStreamingCard_TrimmedWhitespaceDoesNotOpenGate`,
+`TestWithMinInitialContent_DisabledWhenNonPositive`,
+`TestProcessInteractiveEvents_StreamingCardFirstWordNotPosted`,
+`TestProcessInteractiveEvents_StreamingCardContinuationWaitsForContent`,
+`TestProcessInteractiveEvents_StreamingCardQueuedTurnFirstWordNotPosted`.
+
 ### Pi RPC same-turn steering
 
 Pi sessions in persistent RPC mode implement `SessionSteerer` with Pi's native

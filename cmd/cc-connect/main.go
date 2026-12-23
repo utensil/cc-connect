@@ -653,6 +653,9 @@ func main() {
 			if cfg.StreamPreview.MaxChars != nil {
 				spcfg.MaxChars = *cfg.StreamPreview.MaxChars
 			}
+			if cfg.StreamPreview.CardMinInitialChars != nil {
+				spcfg.CardMinInitialChars = *cfg.StreamPreview.CardMinInitialChars
+			}
 			if cfg.StreamPreview.DisabledPlatforms != nil {
 				spcfg.DisabledPlatforms = cfg.StreamPreview.DisabledPlatforms
 			}

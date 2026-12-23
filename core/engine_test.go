@@ -17363,6 +17363,11 @@ func (c *splitRecordingCard) finalizedBody() (bool, string) {
 	defer c.mu.Unlock()
 	return c.final, c.finalBody
 }
+func (c *splitRecordingCard) updatesCopy() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.updates...)
+}
 
 // splitRecordingCardPlatform creates a fresh recording card for every
 // CreateStreamingCard call so a steer-continuation message is observable as a
@@ -17409,6 +17414,9 @@ func (s *steerableControllableSession) steeredPrompts() []string {
 func TestProcessInteractiveEvents_StreamingCardStartsNewMessageAfterSteer(t *testing.T) {
 	p := &splitRecordingCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "zulip"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	spcfg := DefaultStreamPreviewCfg()
+	spcfg.CardMinInitialChars = 0
+	e.SetStreamPreviewCfg(spcfg)
 	sessionKey := "zulip:stream:tasks:steer-split"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	if !session.TryLock() {
@@ -17511,6 +17519,12 @@ func startSteerSplitTurn(t *testing.T, p StreamingCardPlatform) (*Engine, *steer
 		t.Fatal("test platform is not a core.Platform")
 	}
 	e := NewEngine("test", &stubAgent{}, []Platform{platform}, "", LangEnglish)
+	// The steer-split assertions use short first bodies ("before steer"), so
+	// keep the first-word gate open here; the gate is pinned by the
+	// TestMinInitialContentStreamingCard_* and TestProcessInteractiveEvents_StreamingCardFirstWordNotPosted tests.
+	spcfg := DefaultStreamPreviewCfg()
+	spcfg.CardMinInitialChars = 0
+	e.SetStreamPreviewCfg(spcfg)
 	sessionKey := "zulip:stream:tasks:steer-split-case"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	if !session.TryLock() {
