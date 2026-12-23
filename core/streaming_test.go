@@ -640,6 +640,18 @@ func (c *spyStreamingCard) updateCount() int {
 	return len(c.updates)
 }
 
+func (c *spyStreamingCard) updateList() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.updates...)
+}
+
+func (c *spyStreamingCard) finalContent() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.final
+}
+
 // The engine calls Update with the very first streamed token. Without a floor
 // the platform card posts a one-word message that then sits untouched until the
 // rest of the reply arrives. Updates shorter than the floor must not reach the
@@ -657,15 +669,15 @@ func TestMinInitialContentStreamingCard_DelaysFirstUpdate(t *testing.T) {
 		t.Fatalf("Update(short) error = %v", err)
 	}
 	if got := inner.updateCount(); got != 0 {
-		t.Fatalf("short first update reached the platform card: %d update(s) %#v", got, inner.updates)
+		t.Fatalf("short first update reached the platform card: %d update(s) %#v", got, inner.updateList())
 	}
 
 	body := "Let me explain the full answer."
 	if err := card.Update(ctx, body); err != nil {
 		t.Fatalf("Update(qualified) error = %v", err)
 	}
-	if inner.updateCount() != 1 || inner.updates[0] != body {
-		t.Fatalf("first qualified update = %#v, want [%q]", inner.updates, body)
+	if got := inner.updateList(); len(got) != 1 || got[0] != body {
+		t.Fatalf("first qualified update = %#v, want [%q]", got, body)
 	}
 
 	// Once opened, the gate stays open: a later short update is forwarded.
@@ -692,8 +704,28 @@ func TestMinInitialContentStreamingCard_FinalizeBypassesGate(t *testing.T) {
 	if err := card.Finalize(context.Background(), "ok"); err != nil {
 		t.Fatalf("Finalize(short) error = %v", err)
 	}
-	if inner.final != "ok" {
-		t.Fatalf("final body = %q, want %q", inner.final, "ok")
+	if inner.finalContent() != "ok" {
+		t.Fatalf("final body = %q, want %q", inner.finalContent(), "ok")
+	}
+}
+
+// The threshold counts the trimmed body: a whitespace-only Update must not
+// open the gate.
+func TestMinInitialContentStreamingCard_TrimmedWhitespaceDoesNotOpenGate(t *testing.T) {
+	inner := &spyStreamingCard{}
+	card := withMinInitialContent(inner, 5)
+
+	if err := card.Update(context.Background(), "  \n\t  "); err != nil {
+		t.Fatalf("Update(whitespace) error = %v", err)
+	}
+	if got := inner.updateCount(); got != 0 {
+		t.Fatalf("whitespace-only update reached the platform card: %d update(s)", got)
+	}
+	if err := card.Update(context.Background(), "hello"); err != nil {
+		t.Fatalf("Update(qualified) error = %v", err)
+	}
+	if got := inner.updateCount(); got != 1 {
+		t.Fatalf("qualified update after whitespace was dropped: %d update(s)", got)
 	}
 }
 
@@ -710,57 +742,43 @@ func TestWithMinInitialContent_DisabledWhenNonPositive(t *testing.T) {
 	}
 }
 
-// End-to-end wiring: a turn whose first streamed chunk is one word must not
-// forward that word to the platform card, but the final body must land.
-type captureStreamCard struct {
-	mu      sync.Mutex
-	updates []string
-	final   string
-}
-
-func (c *captureStreamCard) Update(_ context.Context, content string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.updates = append(c.updates, content)
-	return nil
-}
-
-func (c *captureStreamCard) Finalize(_ context.Context, content string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.final = content
-	return nil
-}
-
-func (c *captureStreamCard) Failed() bool { return false }
-
-func (c *captureStreamCard) updateList() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]string(nil), c.updates...)
-}
-
-type captureStreamCardPlatform struct {
+type spyStreamingCardPlatform struct {
 	stubPlatformEngine
-	card *captureStreamCard
+	card *spyStreamingCard
 }
 
-func (p *captureStreamCardPlatform) CreateStreamingCard(_ context.Context, _ any) (StreamingCard, error) {
+func (p *spyStreamingCardPlatform) CreateStreamingCard(_ context.Context, _ any) (StreamingCard, error) {
 	return p.card, nil
 }
 
+func waitForStreamCardTest(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		if cond() {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", desc)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// End-to-end wiring of the main turn card: a turn whose first streamed chunk is
+// one word must not forward that word to the platform card, and the first
+// forwarded body must be the qualified accumulated answer.
 func TestProcessInteractiveEvents_StreamingCardFirstWordNotPosted(t *testing.T) {
-	card := &captureStreamCard{}
-	p := &captureStreamCardPlatform{
+	card := &spyStreamingCard{}
+	p := &spyStreamingCardPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "slack"},
 		card:               card,
 	}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetStreamPreviewCfg(StreamPreviewCfg{
 		Enabled:             true,
-		IntervalMs:          1500,
-		MinDeltaChars:       30,
-		MaxChars:            2000,
 		CardMinInitialChars: 20,
 	})
 	sessionKey := "slack:user-streamcard-min-initial"
@@ -779,15 +797,170 @@ func TestProcessInteractiveEvents_StreamingCardFirstWordNotPosted(t *testing.T) 
 
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-streamcard-min-initial", time.Now(), nil, nil, state.replyCtx)
 
-	for _, u := range card.updateList() {
-		if u == "Let" {
-			t.Fatalf("first-word body was forwarded to the platform card: %#v", card.updateList())
+	want := "Let me explain the full answer in detail."
+	if got := card.updateList(); len(got) != 1 || got[0] != want {
+		t.Fatalf("forwarded card updates = %#v, want [%q] (the first word must not be posted)", got, want)
+	}
+	if got := card.finalContent(); !strings.Contains(got, "full answer in detail") {
+		t.Fatalf("final body = %q, want the full answer", got)
+	}
+}
+
+// Wiring of the post-steer continuation card: after a steer split the
+// continuation card must not be created by its first short update; it opens
+// only when the post-steer body reaches the threshold.
+func TestProcessInteractiveEvents_StreamingCardContinuationWaitsForContent(t *testing.T) {
+	p := &splitRecordingCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "zulip"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	spcfg := DefaultStreamPreviewCfg()
+	spcfg.CardMinInitialChars = 20
+	e.SetStreamPreviewCfg(spcfg)
+	sessionKey := "zulip:stream:tasks:steer-split-min-initial"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	if !session.TryLock() {
+		t.Fatal("failed to mark session busy")
+	}
+	agentSession := &steerableControllableSession{
+		controllableAgentSession: newControllableSession("s-steer-split-min-initial"),
+	}
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-steer-split-min-initial",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[sessionKey] = state
+	e.interactiveMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer session.Unlock()
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-steer-split-min-initial", time.Now(), nil, nil, state.replyCtx)
+	}()
+
+	waitForStreamCardTest(t, "initial streaming card", func() bool { return len(p.snapshotCards()) >= 1 })
+	msg := &Message{
+		SessionKey: sessionKey,
+		Platform:   "zulip",
+		UserID:     "u1",
+		UserName:   "user",
+		Content:    "focus on the next step",
+		ReplyCtx:   "ctx-steer-split-min-initial",
+	}
+	if !e.steerBusyMessage(p, msg, sessionKey) {
+		t.Fatal("busy steer should be handled")
+	}
+
+	// First post-steer chunk is short: the continuation card must stay uncreated.
+	agentSession.events <- Event{Type: EventText, Content: "short"}
+	agentSession.events <- Event{Type: EventText, Content: " and the continuation body is long enough"}
+	waitForStreamCardTest(t, "continuation streaming card", func() bool { return len(p.snapshotCards()) >= 2 })
+	agentSession.events <- Event{Type: EventResult, Content: "short and the continuation body is long enough", Done: true}
+	waitForStreamCardTest(t, "turn to finish", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
 		}
+	})
+
+	cards := p.snapshotCards()
+	if len(cards) != 2 {
+		t.Fatalf("cards created = %d, want 2", len(cards))
 	}
-	if len(card.updateList()) == 0 {
-		t.Fatal("qualified answer body never reached the streaming card")
+	updates := cards[1].updatesCopy()
+	if len(updates) == 0 {
+		t.Fatal("post-steer body never reached the continuation card")
 	}
-	if card.final == "" || !strings.Contains(card.final, "full answer in detail") {
-		t.Fatalf("final body = %q, want the full answer", card.final)
+	if updates[0] == "short" {
+		t.Fatalf("short first post-steer chunk created the continuation card: %#v", updates)
+	}
+	if !strings.Contains(updates[0], "short and the continuation body is long enough") {
+		t.Fatalf("first continuation update = %q, want the accumulated post-steer body", updates[0])
+	}
+	if ok, body := cards[0].finalizedBody(); !ok || strings.Contains(body, "short") {
+		t.Fatalf("first card final = (%v, %q), must not contain post-steer text", ok, body)
+	}
+	if ok, body := cards[1].finalizedBody(); !ok || !strings.Contains(body, "continuation body is long enough") {
+		t.Fatalf("continuation card final = (%v, %q)", ok, body)
+	}
+}
+
+// Wiring of the queued next-turn card: the queued turn's short first chunk must
+// not be forwarded to its streaming card; the qualified body opens it.
+func TestProcessInteractiveEvents_StreamingCardQueuedTurnFirstWordNotPosted(t *testing.T) {
+	p := &splitRecordingCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	sess := newQueuingSession("qs-streamcard-min-initial")
+	agent := &controllableAgent{nextSession: sess}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	spcfg := DefaultStreamPreviewCfg()
+	spcfg.CardMinInitialChars = 20
+	e.SetStreamPreviewCfg(spcfg)
+	key := "test:queued-streamcard-min-initial"
+	session := e.sessions.GetOrCreateActive(key)
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx-turn1",
+		pendingMessages: []queuedMessage{
+			{platform: p, replyCtx: "ctx-turn2", content: "queued-msg"},
+		},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	go func() {
+		sess.events <- Event{Type: EventText, Content: "one"}
+		sess.events <- Event{Type: EventResult, Content: "one", Done: true}
+		sess.sendMu.Lock()
+		for len(sess.sendCalls) == 0 {
+			sess.sendMu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			sess.sendMu.Lock()
+		}
+		sess.sendMu.Unlock()
+		sess.events <- Event{Type: EventText, Content: "two"}
+		sess.events <- Event{Type: EventText, Content: " and this queued-turn body is long enough"}
+		sess.events <- Event{Type: EventResult, Content: "two and this queued-turn body is long enough", Done: true}
+	}()
+
+	session.AddHistory("user", "initial-msg")
+	sendDone := make(chan error, 1)
+	sendDone <- nil
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "msg1", time.Now(), nil, sendDone, nil)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processInteractiveEvents did not complete in time")
+	}
+
+	cards := p.snapshotCards()
+	if len(cards) != 2 {
+		t.Fatalf("cards created = %d, want 2 (one per turn)", len(cards))
+	}
+	if u := cards[0].updatesCopy(); len(u) != 0 {
+		t.Fatalf("turn 1 short body reached the streaming card: %#v", u)
+	}
+	if ok, body := cards[0].finalizedBody(); !ok || !strings.Contains(body, "one") {
+		t.Fatalf("turn 1 final = (%v, %q), want the short reply delivered via Finalize", ok, body)
+	}
+	u := cards[1].updatesCopy()
+	if len(u) == 0 {
+		t.Fatal("queued turn body never reached the streaming card")
+	}
+	if u[0] == "two" {
+		t.Fatalf("queued turn first word was forwarded to the streaming card: %#v", u)
+	}
+	if !strings.Contains(u[0], "queued-turn body is long enough") {
+		t.Fatalf("queued turn first update = %q, want the accumulated body", u[0])
+	}
+	if ok, body := cards[1].finalizedBody(); !ok || !strings.Contains(body, "queued-turn body is long enough") {
+		t.Fatalf("queued turn final = (%v, %q)", ok, body)
 	}
 }

@@ -20,9 +20,11 @@ type StreamPreviewCfg struct {
 	IntervalMs     int // minimum ms between updates (default 1500)
 	MinDeltaChars  int // minimum new chars before sending an update (default 30)
 	MaxChars       int // max preview length (default 2000)
-	// CardMinInitialChars is the minimum rune count a streaming card's rendered
-	// body must reach before the card's first Update is forwarded to the
-	// platform. 0 lets the first non-empty update through (the old behaviour).
+	// CardMinInitialChars is the minimum rune count the rendered card body
+	// (thinking/tool rows included, surrounding whitespace trimmed) must reach
+	// before the card's first Update is forwarded to the platform. A zero-value
+	// StreamPreviewCfg disables the gate; DefaultStreamPreviewCfg sets 80. 0
+	// lets the first non-empty update through (the old behaviour).
 	CardMinInitialChars int
 }
 
@@ -49,6 +51,13 @@ func DefaultStreamPreviewCfg() StreamPreviewCfg {
 // the platform's lazy first post happens once a meaningful body exists.
 // Finalize is always forwarded, so a short final reply still reaches the user,
 // and minRunes <= 0 disables the gate.
+//
+// The threshold counts the rendered card body (thinking/tool rows included,
+// surrounding whitespace trimmed), not just the answer text.
+//
+// Not safe for concurrent use: the engine drives one card from the
+// processInteractiveEvents goroutine; do not call Update/Finalize from another
+// goroutine.
 type minInitialContentStreamingCard struct {
 	inner    StreamingCard
 	minRunes int

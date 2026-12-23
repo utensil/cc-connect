@@ -214,7 +214,7 @@ type StreamPreviewConfig struct {
 	IntervalMs          *int     `toml:"interval_ms"`                  // min ms between updates; default 1500
 	MinDeltaChars       *int     `toml:"min_delta_chars"`              // min new chars before update; default 30
 	MaxChars            *int     `toml:"max_chars"`                    // max preview length; default 2000
-	CardMinInitialChars *int     `toml:"card_min_initial_chars"`       // min runes before a streaming card's first message; default 80, 0 disables
+	CardMinInitialChars *int     `toml:"card_min_initial_chars"`       // min runes of the rendered card body (thinking/tool rows included) before the card's first message; default 80, 0 disables
 }
 
 // InstantReplyConfig controls the immediate confirmation reply sent when a message

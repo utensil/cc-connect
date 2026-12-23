@@ -17363,6 +17363,11 @@ func (c *splitRecordingCard) finalizedBody() (bool, string) {
 	defer c.mu.Unlock()
 	return c.final, c.finalBody
 }
+func (c *splitRecordingCard) updatesCopy() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.updates...)
+}
 
 // splitRecordingCardPlatform creates a fresh recording card for every
 // CreateStreamingCard call so a steer-continuation message is observable as a
@@ -17516,7 +17521,7 @@ func startSteerSplitTurn(t *testing.T, p StreamingCardPlatform) (*Engine, *steer
 	e := NewEngine("test", &stubAgent{}, []Platform{platform}, "", LangEnglish)
 	// The steer-split assertions use short first bodies ("before steer"), so
 	// keep the first-word gate open here; the gate is pinned by the
-	// TestMinInitialContentStreamingCard_* and StreamingCardFirstWordNotPosted tests.
+	// TestMinInitialContentStreamingCard_* and TestProcessInteractiveEvents_StreamingCardFirstWordNotPosted tests.
 	spcfg := DefaultStreamPreviewCfg()
 	spcfg.CardMinInitialChars = 0
 	e.SetStreamPreviewCfg(spcfg)
