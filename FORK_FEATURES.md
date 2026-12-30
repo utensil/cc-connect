@@ -84,7 +84,13 @@ splitter at `cardMaxChars = 9000` Unicode characters (the same default as the
 message, later chunks post as continuation messages and keep being edited as
 content grows, and shrinking content deletes the now-unused continuation
 messages. Every POST/PATCH stays below the limit; short turns are unchanged.
-Tests: `TestStreamingCard_SplitsLongContentAcrossMessages`.
+Tests: `TestStreamingCard_SplitsLongContentAcrossMessages`. Trade-offs:
+continuation chunks are separate topic messages (they can interleave with other
+messages in a busy topic); shrink deletion is best-effort and logs WARN on
+failure; a mid-chunk API failure marks the card failed and the engine's
+existing fallback resends the full body, which can duplicate chunks already
+delivered; the splitter is code-fence aware but not multi-line `$$`-aware (the
+`zulip-api` skill already requires single-line `$$formula$$`).
 
 Steering and busy-message acknowledgements are delivered as **reactions**,
 matching the Discord behaviour: the platform implements

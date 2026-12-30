@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1202,22 +1203,7 @@ const cardUpdateMinInterval = 3 * time.Second
 const cardMaxChars = 9000
 
 func splitCardContent(content string) []string {
-	if content == "" {
-		return nil
-	}
 	return core.SplitMessageCodeFenceAware(content, cardMaxChars)
-}
-
-func chunksEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (c *zulipStreamingCard) sendInitial(ctx context.Context, content string) (int64, error) {
@@ -1261,7 +1247,7 @@ func (c *zulipStreamingCard) update(ctx context.Context, content string, throttl
 		return nil
 	}
 	chunks := splitCardContent(content)
-	if len(chunks) == 0 || chunksEqual(chunks, c.lastChunks) {
+	if len(chunks) == 0 || slices.Equal(chunks, c.lastChunks) {
 		return nil
 	}
 	if throttle && len(c.messageIDs) > 0 && time.Since(c.lastUpdate) < cardUpdateMinInterval {
@@ -1293,7 +1279,7 @@ func (c *zulipStreamingCard) update(ctx context.Context, content string, throttl
 		// earlier chunk count; delete the now-unused continuation messages.
 		for i := len(chunks); i < len(c.messageIDs); i++ {
 			if err := c.platform.deleteMessage(ctx, c.messageIDs[i]); err != nil {
-				slog.Debug("zulip streaming card: failed to delete shrunk overflow message",
+				slog.Warn("zulip streaming card: failed to delete shrunk overflow message",
 					"message_id", c.messageIDs[i], "error", err)
 			}
 		}

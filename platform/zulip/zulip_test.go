@@ -589,6 +589,7 @@ func TestStreamingCard_SplitsLongContentAcrossMessages(t *testing.T) {
 	nextID := int64(100)
 	bodies := map[int64]string{}
 	posts := 0
+	patches := 0
 	var deleted []int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
@@ -607,6 +608,7 @@ func TestStreamingCard_SplitsLongContentAcrossMessages(t *testing.T) {
 			var id int64
 			_, _ = fmt.Sscanf(idText, "%d", &id)
 			mu.Lock()
+			patches++
 			bodies[id] = content
 			mu.Unlock()
 			_, _ = fmt.Fprint(w, `{"result":"success","msg":""}`)
@@ -675,8 +677,30 @@ func TestStreamingCard_SplitsLongContentAcrossMessages(t *testing.T) {
 		}
 	}
 
+	// Per-chunk dedup: growing the tail edits only the last chunk and must not
+	// re-PATCH stable earlier chunks or create new messages.
+	updatedBody := longBody + "\nextra tail line"
+	zcard.mu.Lock()
+	zcard.lastUpdate = time.Now().Add(-time.Minute)
+	zcard.mu.Unlock()
+	mu.Lock()
+	postsBefore, patchesBefore := posts, patches
+	mu.Unlock()
+	if err := card.Update(ctx, updatedBody); err != nil {
+		t.Fatalf("Update(updated) error = %v", err)
+	}
+	mu.Lock()
+	postsAfter, patchesAfter := posts, patches
+	mu.Unlock()
+	if postsAfter != postsBefore {
+		t.Fatalf("tail growth POSTed %d new messages, want 0", postsAfter-postsBefore)
+	}
+	if patchesAfter-patchesBefore != 1 {
+		t.Fatalf("tail growth made %d PATCHes, want 1 (only the last chunk)", patchesAfter-patchesBefore)
+	}
+
 	// Finalize must land the sentinel in the final chunk without exceeding the limit.
-	if err := card.Finalize(ctx, longBody); err != nil {
+	if err := card.Finalize(ctx, updatedBody); err != nil {
 		t.Fatalf("Finalize(long) error = %v", err)
 	}
 	mu.Lock()
