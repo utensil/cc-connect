@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -440,6 +441,10 @@ func (p *Platform) editMessage(ctx context.Context, id int64, content string) er
 	body := url.Values{}
 	body.Set("content", content)
 	return p.apiCall(ctx, http.MethodPatch, "/messages/"+strconv.FormatInt(id, 10), body, nil)
+}
+
+func (p *Platform) deleteMessage(ctx context.Context, id int64) error {
+	return p.apiCall(ctx, http.MethodDelete, "/messages/"+strconv.FormatInt(id, 10), nil, nil)
 }
 
 func (p *Platform) addReaction(ctx context.Context, id int64, emojiName string) error {
@@ -1166,25 +1171,40 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, handle any) error {
 // Update() with the full body each time — implementations do NOT compose;
 // they only render the final markdown into a Zulip message.
 
-// zulipStreamingCard implements core.StreamingCard by editing a single Zulip
-// message in place as the engine accumulates content over the turn.
+// zulipStreamingCard implements core.StreamingCard by keeping the streamed
+// turn in one or more Zulip messages, each safely below Zulip's hard
+// 10000-character message limit. Content is split on Markdown/code-fence
+// boundaries (the same 9000-character default used by the zulip-api skill's
+// send-verified-message helper): later chunks post as continuation messages,
+// earlier chunks keep getting edited in place so the stream stays live across
+// the whole turn.
 type zulipStreamingCard struct {
-	platform    *Platform
-	replyCtx    replyContext
-	mu          sync.Mutex
-	messageID   int64     // 0 until first Update() posts the initial message
-	lastContent string    // dedup: skip PATCHes that would send identical content
-	lastUpdate  time.Time // last successful POST/PATCH, for the throttle window
-	failed      bool
+	platform   *Platform
+	replyCtx   replyContext
+	mu         sync.Mutex
+	messageIDs []int64   // card messages, one per <= cardMaxChars chunk
+	lastChunks []string  // content last written per message (for dedup)
+	lastUpdate time.Time // last successful write, for the throttle window
+	failed     bool
 }
 
-// cardUpdateMinInterval coalesces streaming-card PATCHes. The engine updates the
+// cardUpdateMinInterval coalesces streaming-card writes. The engine updates the
 // card on every streamed chunk, i.e. per token, and a per-token edit stream
 // makes the message unreadable in a Zulip client and hammers the realm with
 // PATCH requests for no information gain. Slack's implementation uses the same
 // 3 s guidance for its own rate limits; Finalize is exempt so the last edit
 // always lands.
 const cardUpdateMinInterval = 3 * time.Second
+
+// cardMaxChars matches the send-verified-message skill's default 9000 Unicode
+// characters, leaving margin below Zulip's hard 10000-character limit. An
+// over-limit PATCH/POST is silently truncated by Zulip with
+// "[message truncated]"; chunking here prevents that.
+const cardMaxChars = 9000
+
+func splitCardContent(content string) []string {
+	return core.SplitMessageCodeFenceAware(content, cardMaxChars)
+}
 
 func (c *zulipStreamingCard) sendInitial(ctx context.Context, content string) (int64, error) {
 	switch c.replyCtx.kind {
@@ -1199,6 +1219,8 @@ func (c *zulipStreamingCard) sendInitial(ctx context.Context, content string) (i
 
 // Update replaces the card body with `content`. First call POSTs a new
 // message; subsequent calls PATCH it, at most once per cardUpdateMinInterval.
+// Content longer than cardMaxChars is split into sequential continuation
+// messages, each of which is edited like the first so all chunks stay live.
 func (c *zulipStreamingCard) Update(ctx context.Context, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1208,7 +1230,8 @@ func (c *zulipStreamingCard) Update(ctx context.Context, content string) error {
 // Finalize renders the final content. Zulip has no separate "final" concept, so
 // this is a last Update — except that it ignores the throttle: the final body
 // must land even when the turn settles inside the current window (and it posts
-// the card when nothing was sent yet).
+// the card when nothing was sent yet). Long final content is split across
+// multiple messages so every byte stays below Zulip's message limit.
 func (c *zulipStreamingCard) Finalize(ctx context.Context, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1220,27 +1243,49 @@ func (c *zulipStreamingCard) update(ctx context.Context, content string, throttl
 	if c.failed {
 		return errors.New("zulip streaming card: previously failed")
 	}
-	if content == "" || content == c.lastContent {
+	if content == "" {
 		return nil
 	}
-	if throttle && c.messageID != 0 && time.Since(c.lastUpdate) < cardUpdateMinInterval {
+	chunks := splitCardContent(content)
+	if len(chunks) == 0 || slices.Equal(chunks, c.lastChunks) {
+		return nil
+	}
+	if throttle && len(c.messageIDs) > 0 && time.Since(c.lastUpdate) < cardUpdateMinInterval {
 		// Coalesced: the next tick (or Finalize) carries the newer body.
 		return nil
 	}
-	if c.messageID == 0 {
-		id, err := c.sendInitial(ctx, content)
+	for i, chunk := range chunks {
+		if i < len(c.messageIDs) {
+			if i < len(c.lastChunks) && c.lastChunks[i] == chunk {
+				continue
+			}
+			if err := c.platform.editMessage(ctx, c.messageIDs[i], chunk); err != nil {
+				c.failed = true
+				return err
+			}
+			c.lastChunks[i] = chunk
+			continue
+		}
+		id, err := c.sendInitial(ctx, chunk)
 		if err != nil {
 			c.failed = true
 			return err
 		}
-		c.messageID = id
-	} else {
-		if err := c.platform.editMessage(ctx, c.messageID, content); err != nil {
-			c.failed = true
-			return err
-		}
+		c.messageIDs = append(c.messageIDs, id)
+		c.lastChunks = append(c.lastChunks, chunk)
 	}
-	c.lastContent = content
+	if len(chunks) < len(c.messageIDs) {
+		// A rewrite (e.g. replaced thinking text) can shrink the card below an
+		// earlier chunk count; delete the now-unused continuation messages.
+		for i := len(chunks); i < len(c.messageIDs); i++ {
+			if err := c.platform.deleteMessage(ctx, c.messageIDs[i]); err != nil {
+				slog.Warn("zulip streaming card: failed to delete shrunk overflow message",
+					"message_id", c.messageIDs[i], "error", err)
+			}
+		}
+		c.messageIDs = c.messageIDs[:len(chunks)]
+		c.lastChunks = c.lastChunks[:len(chunks)]
+	}
 	c.lastUpdate = time.Now()
 	return nil
 }
