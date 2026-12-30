@@ -579,6 +579,137 @@ func TestStreamingCard_SkipsIdenticalBodies(t *testing.T) {
 	}
 }
 
+// Long streaming-card content must never be sent as one >10000-character
+// Zulip message (which Zulip silently rewrites with "[message truncated]").
+// It is split into <=cardMaxChars chunks: the first message is edited in place,
+// continuation chunks post as follow-up messages, and a shrink deletes unused
+// continuations.
+func TestStreamingCard_SplitsLongContentAcrossMessages(t *testing.T) {
+	var mu sync.Mutex
+	nextID := int64(100)
+	bodies := map[int64]string{}
+	posts := 0
+	var deleted []int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		content := r.Form.Get("content")
+		switch r.Method {
+		case http.MethodPost:
+			mu.Lock()
+			posts++
+			id := nextID
+			nextID++
+			bodies[id] = content
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"result":"success","id":%d,"msg":""}`, id)
+		case http.MethodPatch:
+			idText := strings.TrimPrefix(r.URL.Path, "/api/v1/messages/")
+			var id int64
+			_, _ = fmt.Sscanf(idText, "%d", &id)
+			mu.Lock()
+			bodies[id] = content
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"result":"success","msg":""}`)
+		case http.MethodDelete:
+			idText := strings.TrimPrefix(r.URL.Path, "/api/v1/messages/")
+			var id int64
+			_, _ = fmt.Sscanf(idText, "%d", &id)
+			mu.Lock()
+			deleted = append(deleted, id)
+			delete(bodies, id)
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"result":"success","msg":""}`)
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	p := newTestPlatform(t, server.URL, nil)
+	card, err := p.CreateStreamingCard(context.Background(), replyContext{kind: "stream", stream: "tasks", topic: "demo"})
+	if err != nil {
+		t.Fatalf("CreateStreamingCard() error = %v", err)
+	}
+	ctx := context.Background()
+	if err := card.Update(ctx, "intro"); err != nil {
+		t.Fatalf("Update(intro) error = %v", err)
+	}
+
+	var long strings.Builder
+	for i := 0; i < 1200; i++ {
+		fmt.Fprintf(&long, "line %04d: lorem ipsum dolor sit amet\n", i)
+	}
+	longBody := long.String() + "\nFINAL_SENTINEL"
+	if got := len([]rune(longBody)); got <= 2*cardMaxChars {
+		t.Fatalf("test body only %d runes; want > 2*cardMaxChars", got)
+	}
+
+	// Bypass the 3s throttle for the mid-stream Update.
+	zcard := card.(*zulipStreamingCard)
+	zcard.mu.Lock()
+	zcard.lastUpdate = time.Now().Add(-time.Minute)
+	zcard.mu.Unlock()
+	if err := card.Update(ctx, longBody); err != nil {
+		t.Fatalf("Update(long) error = %v", err)
+	}
+	mu.Lock()
+	gotPosts := posts
+	gotBodies := make([]string, 0, len(bodies))
+	for _, b := range bodies {
+		gotBodies = append(gotBodies, b)
+	}
+	mu.Unlock()
+	if gotPosts < 2 {
+		t.Fatalf("long card content made %d POSTs, want at least 2", gotPosts)
+	}
+	wantChunks := len(core.SplitMessageCodeFenceAware(longBody, cardMaxChars))
+	if gotPosts != wantChunks {
+		t.Fatalf("long card content made %d POSTs, want one per chunk (%d)", gotPosts, wantChunks)
+	}
+	for _, b := range gotBodies {
+		if n := len([]rune(b)); n > cardMaxChars {
+			t.Fatalf("streamed chunk has %d runes, want <= %d", n, cardMaxChars)
+		}
+		if strings.Contains(b, "[message truncated]") {
+			t.Fatalf("streamed chunk was truncated by Zulip: %q", b[:80])
+		}
+	}
+
+	// Finalize must land the sentinel in the final chunk without exceeding the limit.
+	if err := card.Finalize(ctx, longBody); err != nil {
+		t.Fatalf("Finalize(long) error = %v", err)
+	}
+	mu.Lock()
+	foundSentinel := false
+	for _, b := range bodies {
+		if n := len([]rune(b)); n > cardMaxChars {
+			t.Fatalf("final chunk has %d runes, want <= %d", n, cardMaxChars)
+		}
+		if strings.Contains(b, "FINAL_SENTINEL") {
+			foundSentinel = true
+		}
+	}
+	mu.Unlock()
+	if !foundSentinel {
+		t.Fatal("final chunk with sentinel was not written")
+	}
+
+	// A final rewrite shorter than the earlier chunk count must delete the
+	// leftover continuation messages.
+	if err := card.Finalize(ctx, "short final"); err != nil {
+		t.Fatalf("Finalize(short) error = %v", err)
+	}
+	mu.Lock()
+	left := len(bodies)
+	deletedCount := len(deleted)
+	finalBody := bodies[100]
+	mu.Unlock()
+	if left != 1 || finalBody != "short final" || deletedCount != wantChunks-1 {
+		t.Fatalf("shrink result = %d messages, %d deleted, body=%q; want 1 message, %d deleted",
+			left, deletedCount, finalBody, wantChunks-1)
+	}
+}
+
 // Regression: a poll loop can stop completing /events round-trips without returning an
 // error. Recovery must be in-process — abort the wedged request so the loop reconnects and
 // catches up — never a process exit that kills hours-long agent turns. Fresh progress and a
